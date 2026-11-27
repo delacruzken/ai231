@@ -21,13 +21,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from uuid import uuid4
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from me3 import __version__
 from me3.config import ROOT, load_config, load_secrets
+from me3.documents.ingest import IngestJobs
 from me3.session.controller import SessionController
 from me3.speech.device import device_snapshot
 
@@ -119,6 +122,12 @@ def create_app(controller: SessionController | None = None) -> FastAPI:
         asyncio.run_coroutine_threadsafe(_send_all(), loop)
 
     ctrl.on_event = broadcast
+    documents_jobs = IngestJobs(
+        ctrl.tasks.documents,
+        cfg.documents,
+        ROOT / "workspaces" / "documents" / "uploads",
+        on_event=broadcast,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -317,6 +326,61 @@ def create_app(controller: SessionController | None = None) -> FastAPI:
         from me3.benchmark.reset import reset_controller_for_trial
 
         return reset_controller_for_trial(ctrl)
+
+    @app.post("/api/documents", status_code=202)
+    async def post_documents(
+        file: UploadFile = File(...),
+        name: str = Form(default=""),
+        _: None = Depends(auth),
+    ):
+        """Upload a zip of reference documents; indexing runs in the background.
+
+        The archive is size-capped while streaming, checked for the zip signature,
+        then validated and indexed by ``IngestJobs``. Progress arrives as ``documents``
+        events on the session WebSocket and from ``GET /api/documents/status``.
+        """
+        if documents_jobs.busy():
+            raise HTTPException(status_code=409, detail="another document set is still indexing")
+        max_bytes = cfg.documents.max_upload_mb * 1024 * 1024
+        uploads = ROOT / "workspaces" / "documents" / "uploads"
+        uploads.mkdir(parents=True, exist_ok=True)
+        dest = uploads / f"{uuid4().hex}.zip"
+        written = 0
+        try:
+            with dest.open("wb") as out:
+                while chunk := await file.read(1 << 20):
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"upload exceeds {cfg.documents.max_upload_mb} MB",
+                        )
+                    out.write(chunk)
+            with dest.open("rb") as fh:
+                if fh.read(4) not in (b"PK\x03\x04", b"PK\x05\x06"):
+                    raise HTTPException(status_code=400, detail="upload is not a zip archive")
+        except HTTPException:
+            dest.unlink(missing_ok=True)
+            raise
+        label = (name or Path(file.filename or "documents").stem).strip()[:80] or "documents"
+        try:
+            return documents_jobs.submit(dest, label)
+        except Exception as exc:  # IngestRejected: busy race or other refusal
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/documents")
+    def get_documents(_: None = Depends(auth)):
+        return {"active": ctrl.tasks.documents.active_set(), "job": documents_jobs.status()}
+
+    @app.get("/api/documents/status")
+    def get_documents_status(_: None = Depends(auth)):
+        return {"job": documents_jobs.status()}
+
+    @app.delete("/api/documents")
+    def delete_documents(_: None = Depends(auth)):
+        if documents_jobs.busy():
+            raise HTTPException(status_code=409, detail="a document set is still indexing")
+        return {"cleared": ctrl.tasks.documents.clear_active()}
 
     @app.get("/api/devices")
     def devices(_: None = Depends(auth)):
