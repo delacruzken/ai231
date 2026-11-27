@@ -10,12 +10,31 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 from uuid import uuid4
 
-from me3.conversation.live_facts import needs_live_web_evidence
+from me3.conversation.live_facts import is_session_local, is_time_sensitive, needs_live_web_evidence
 from me3.tasks.tools import TOOL_DEFINITIONS, dispatch_tool
 
 logger = logging.getLogger("me3.conversation.llm")
 
 ToolExecutor = Callable[[str, dict[str, Any]], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class DocumentRouting:
+    """Per-turn document state. ``matches`` means the loaded index has a lexical hit."""
+
+    loaded: bool
+    matches: bool
+    set_name: str | None = None
+
+
+def _next_forced_tool(done: list[dict[str, Any]], *, doc_first: bool, force_web: bool) -> str | None:
+    """Document search first when it may answer; then web search for live facts."""
+    names = {tr.get("name") for tr in done}
+    if doc_first and "doc_search" not in names:
+        return "doc_search"
+    if force_web and "web_search" not in names:
+        return "web_search"
+    return None
 
 
 @dataclass
@@ -35,6 +54,7 @@ class BaseLLM:
         *,
         tools_enabled: bool = False,
         tool_executor: ToolExecutor | None = None,
+        document_routing: DocumentRouting | None = None,
     ) -> Iterator[LlmChunk]:
         raise NotImplementedError
 
@@ -61,6 +81,7 @@ class MockLLM(BaseLLM):
         *,
         tools_enabled: bool = False,
         tool_executor: ToolExecutor | None = None,
+        document_routing: DocumentRouting | None = None,
     ) -> Iterator[LlmChunk]:
         tid = turn_id or str(uuid4())
         user = ""
@@ -71,7 +92,10 @@ class MockLLM(BaseLLM):
 
         tool_results: list[dict[str, Any]] = []
         if tools_enabled and tool_executor:
-            tool_results = self._maybe_tools(user, tool_executor)
+            if document_routing and document_routing.loaded and document_routing.matches and not is_session_local(user):
+                tool_results = [{"name": "doc_search", "result": tool_executor("doc_search", {"query": user})}]
+            else:
+                tool_results = self._maybe_tools(user, tool_executor)
             with self._lock:
                 if tid in self._cancel:
                     return
@@ -222,6 +246,13 @@ class MockLLM(BaseLLM):
             elif name == "notes_search":
                 notes = r.get("notes") or []
                 parts.append(f"Found {len(notes)} note{'s' if len(notes) != 1 else ''}.")
+            elif name == "doc_search":
+                hits = r.get("hits") or []
+                if hits:
+                    top = hits[0]
+                    parts.append(f"In {top.get('file')}, {top.get('location')}: {(top.get('text') or '')[:160]}")
+                else:
+                    parts.append("The documents do not seem to contain that.")
             elif name in ("web_search", "web_fetch", "web_crawl"):
                 evidence = r.get("evidence") or []
                 lower = user.lower()
@@ -315,6 +346,7 @@ class AnthropicLLM(BaseLLM):
         *,
         tools_enabled: bool = False,
         tool_executor: ToolExecutor | None = None,
+        document_routing: DocumentRouting | None = None,
     ) -> Iterator[LlmChunk]:
         tid = turn_id or str(uuid4())
         api_messages: list[dict[str, Any]] = [
@@ -328,7 +360,18 @@ class AnthropicLLM(BaseLLM):
             if m.get("role") == "user" and isinstance(m.get("content"), str):
                 last_user = m["content"]
                 break
-        force_web = needs_live_web_evidence(last_user)
+        doc_first = bool(
+            document_routing
+            and document_routing.loaded
+            and document_routing.matches
+            and not is_session_local(last_user)
+        )
+        # When the loaded documents match, they answer first; web is then required only for
+        # explicitly time-sensitive wording (generic "What is...?" stays on the documents).
+        if doc_first:
+            force_web = is_time_sensitive(last_user)
+        else:
+            force_web = needs_live_web_evidence(last_user)
         try:
             if tools_enabled and tool_executor:
                 # Tool round(s) non-streaming for reliability, then stream final text.
@@ -346,15 +389,13 @@ class AnthropicLLM(BaseLLM):
                         "messages": api_messages,
                         "tools": TOOL_DEFINITIONS,
                     }
-                    # First round: force web_search for live-fact questions so Haiku
-                    # cannot confidently answer from stale training memory (e.g. presidents).
-                    if (
-                        round_i == 0
-                        and force_web
-                        and not any(tr.get("name") == "web_search" for tr in tool_results_acc)
-                    ):
-                        kwargs["tool_choice"] = {"type": "tool", "name": "web_search"}
-                        logger.info("forcing web_search for live-fact turn=%s", tid)
+                    # Force the next evidence tool the turn needs: documents first when the
+                    # loaded set matches the question, then web search for live facts (so
+                    # Haiku cannot answer stale world facts from training memory).
+                    forced = _next_forced_tool(tool_results_acc, doc_first=doc_first, force_web=force_web)
+                    if forced:
+                        kwargs["tool_choice"] = {"type": "tool", "name": forced}
+                        logger.info("forcing %s turn=%s", forced, tid)
                     resp = self._client.messages.create(**kwargs)
                     if resp.stop_reason == "tool_use":
                         tool_uses = [b for b in resp.content if b.type == "tool_use"]

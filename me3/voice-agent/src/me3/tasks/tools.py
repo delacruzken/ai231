@@ -161,6 +161,42 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "doc_search",
+        "description": (
+            "Search the reference documents the owner loaded for this session (the document set "
+            "named in the system prompt). Returns matching passages with file name and location "
+            "(page, slide, sheet rows, lines). Call it first for any question the documents may "
+            "answer. Use the words the owner used; keep names, codes, and numbers exactly as "
+            "spoken. If nothing matches, try other words once, then say the documents do not "
+            "contain it."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "description": "Optional, 1 to 10"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "doc_read",
+        "description": (
+            "Read one loaded document by file name, optionally one section. Use after doc_search "
+            "when a passage is cut off, or when a figure needs its whole table or sheet to be "
+            "read correctly. Pass location as a section label from a search hit or from the "
+            "not-found list, such as 'page 3', 'slide 2', or 'sheet Sales'."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "File name or path inside the set"},
+                "location": {"type": "string", "description": "Optional section label"},
+            },
+            "required": ["file"],
+        },
+    },
+    {
         "name": "jobs_submit",
         "description": (
             "Submit a coding/build job to the OpenCode worker. Call this whenever the owner "
@@ -324,6 +360,8 @@ _NAME_TO_MCP = {
     "web_search": "web.search",
     "web_fetch": "web.fetch",
     "web_crawl": "web.crawl",
+    "doc_search": "doc.search",
+    "doc_read": "doc.read",
     "jobs_submit": "jobs.submit",
     "jobs_status": "jobs.status",
     "jobs_update": "jobs.update",

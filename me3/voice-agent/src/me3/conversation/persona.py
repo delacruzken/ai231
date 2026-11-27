@@ -13,7 +13,29 @@ from zoneinfo import ZoneInfo
 from me3.profile.owner import format_owner_for_prompt, format_publication_for_prompt
 
 # Deck §2 — keep in sync with docs/PROMPT_v1.md
-PROMPT_VERSION = "v1.3"
+PROMPT_VERSION = "v1.4"
+
+
+def format_document_set_for_prompt(document_set: dict[str, Any] | None) -> str:
+    """Document-first rules when the owner has loaded a reference set (MEX4)."""
+    if not document_set:
+        return ""
+    files = document_set.get("files") or []
+    listing = ", ".join(files[:40]) if files else "(none)"
+    more = f" and {document_set['file_count'] - 40} more" if document_set.get("file_count", 0) > 40 else ""
+    return (
+        f"Reference documents: the owner loaded the set '{document_set.get('name', 'documents')}' "
+        f"with {document_set.get('file_count', 0)} file(s): {listing}{more}. "
+        "For any question the documents may answer, call doc_search first, then answer only "
+        "from the returned passages. Name the file and location briefly when you use one "
+        "(for example 'in the pricing sheet, sheet Q3'). Copy names, codes, figures, and dates "
+        "exactly as the passage states them; for a calculation, read the figures from the "
+        "passages and do the arithmetic. A question may need several documents, or a document "
+        "plus a web search for a current figure; combine them and say which part came from "
+        "the documents. If the documents do not contain the answer, say so plainly; use "
+        "web_search only for a live world fact. Never answer document questions from training "
+        "memory. Use doc_read when a passage is cut off or a whole table is needed.\n"
+    )
 
 
 def build_system_prompt(
@@ -25,6 +47,7 @@ def build_system_prompt(
     delegation_provider: str | None = None,
     publication_provider: str | None = None,
     publication_target: dict[str, Any] | None = None,
+    document_set: dict[str, Any] | None = None,
 ) -> str:
     try:
         now = datetime.now(ZoneInfo(timezone))
@@ -119,6 +142,7 @@ def build_system_prompt(
         "Never publish secrets; require explicit owner confirmation before publishing.\n"
         f"{format_owner_for_prompt(owner_profile)}\n"
         f"{format_publication_for_prompt(publication_target)}\n"
+        f"{format_document_set_for_prompt(document_set)}"
         f"{backends}"
         f"Runtime clock: {stamp} (timezone={timezone}, locale={locale}). "
         "Use this for 'today/now'; do not invent dates from training knowledge. "

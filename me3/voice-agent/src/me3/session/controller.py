@@ -156,6 +156,7 @@ class SessionController:
         self.tasks = TaskService(
             timezone_name=self.cfg.session.timezone,
             force_mock_retrieval=retrieval_mock,
+            documents_cfg=self.cfg.documents,
         )
         self.owner_store = OwnerProfileStore()
         # Benchmark runs should not hit a live OpenCode/GitHub by accident
