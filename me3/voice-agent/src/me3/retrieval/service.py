@@ -55,6 +55,40 @@ class RetrievalService:
             ),
         }
 
+    def search_many(self, queries: list[str], **kwargs: Any) -> dict[str, Any]:
+        """Primary query first, then optional alternates; results merged by URL.
+
+        Alternates are for the model's corrected-name guesses. A failed alternate is
+        recorded in ``alternate_errors`` and never fails the primary search.
+        """
+        cleaned = [str(q).strip() for q in queries if q and str(q).strip()]
+        if not cleaned:
+            raise ValueError("query is required")
+        primary, *alts = cleaned
+        base = self.search(primary, **kwargs)
+        merged = list(base["evidence"])
+        seen = {e["url"] for e in merged if e.get("url")}
+        searched = [primary]
+        errors: list[dict[str, str]] = []
+        for alt in alts:
+            try:
+                extra = self.search(alt, **kwargs)
+            except Exception as exc:  # noqa: BLE001 - alternates are best-effort
+                errors.append({"query": alt, "error": str(exc)[:200]})
+                continue
+            searched.append(alt)
+            for e in extra["evidence"]:
+                u = e.get("url")
+                if u and u not in seen:
+                    seen.add(u)
+                    merged.append(e)
+        base["evidence"] = merged
+        base["count"] = len(merged)
+        base["queries"] = searched
+        if errors:
+            base["alternate_errors"] = errors
+        return base
+
     def fetch(self, url: str | None = None, urls: list[str] | None = None, **_kwargs: Any) -> dict[str, Any]:
         targets: list[str] = []
         if urls:

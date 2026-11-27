@@ -111,6 +111,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
+                "alternate_queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 2,
+                    "description": (
+                        "Optional, up to 2. Use when the transcript may be misheard: the most "
+                        "likely correctly spelled name or phrasing, searched in the same call "
+                        "and merged with the primary results. Leave empty when the query is clear."
+                    ),
+                },
                 "max_results": {"type": "integer"},
                 "topic": {
                     "type": "string",

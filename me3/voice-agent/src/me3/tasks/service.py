@@ -180,8 +180,12 @@ class TaskService:
                 raise ValueError(f"note not found: {note_id}")
             return {"note": deleted}
         if tool == "web.search":
-            return self.retrieval.search(
-                kwargs.get("query") or kwargs.get("q") or "",
+            alts = kwargs.get("alternate_queries") or []
+            if isinstance(alts, str):
+                alts = [alts]
+            queries = [kwargs.get("query") or kwargs.get("q") or "", *[str(a) for a in alts][:2]]
+            return self.retrieval.search_many(
+                queries,
                 max_results=int(kwargs.get("max_results") or 5),
                 search_depth=str(kwargs.get("search_depth") or "basic"),
                 topic=kwargs.get("topic"),
