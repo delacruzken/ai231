@@ -135,6 +135,19 @@ class PendingConfig(BaseModel):
     opencode_server: bool = True
 
 
+class DocumentsConfig(BaseModel):
+    """MEX4 document set limits. Zip ingest is untrusted input: every cap is enforced."""
+
+    max_upload_mb: int = 200
+    max_members: int = 500
+    max_member_mb: int = 100
+    max_uncompressed_mb: int = 800
+    max_compression_ratio: int = 200
+    max_chunks: int = 20000
+    chunk_chars: int = 900
+    search_results: int = 5
+
+
 class AppConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)
@@ -144,6 +157,7 @@ class AppConfig(BaseModel):
     ui: UiConfig = Field(default_factory=UiConfig)
     mcp: McpConfig = Field(default_factory=McpConfig)
     pending: PendingConfig = Field(default_factory=PendingConfig)
+    documents: DocumentsConfig = Field(default_factory=DocumentsConfig)
 
 
 class EnvSecrets(BaseSettings):

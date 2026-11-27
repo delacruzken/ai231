@@ -119,3 +119,14 @@ pending:
   m1a_device_path: true
   execution_permissions: true
   opencode_server: true
+
+documents:
+  # MEX4 document set (zip upload). Untrusted input: caps are enforced at ingest.
+  max_upload_mb: 200
+  max_members: 500
+  max_member_mb: 100
+  max_uncompressed_mb: 800
+  max_compression_ratio: 200
+  max_chunks: 20000
+  chunk_chars: 900
+  search_results: 5
