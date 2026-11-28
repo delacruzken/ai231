@@ -6,23 +6,34 @@ ratio (zip bomb). Skipped per member, with a reason: symlinks, hidden or system 
 nested archives, unsupported or legacy formats, members over the per-file cap, and
 files with no extractable text. Nothing is written to disk except the upload itself;
 document text is parsed in memory and stored in SQLite.
+
+Sized for about 1 GB zipped: members are extracted in parallel worker processes (spawned,
+so a crashing parser cannot take the server down), results are written in batched
+transactions, and the set is searchable while it is still indexing.
 """
 
 from __future__ import annotations
 
 import logging
+import multiprocessing
+import os
 import re
 import threading
 import time
 import zipfile
+from collections import deque
+from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from uuid import uuid4
 
 from me3.config import DocumentsConfig
-from me3.documents.extract import extract, format_for, pack
+from me3.documents.extract import format_for
 from me3.documents.store import DocumentStore
+from me3.documents.worker import close_zips, process_member
 
 logger = logging.getLogger("me3.documents.ingest")
 
@@ -90,6 +101,75 @@ def plan_members(zf: zipfile.ZipFile, cfg: DocumentsConfig) -> tuple[list[_Membe
     return keep, skipped
 
 
+_MAX_SKIP_LIST = 500
+
+
+class _Skips:
+    """Skip reasons for the report. The list is capped so 50k files cannot bloat the row."""
+
+    def __init__(self, initial: list[dict[str, str]]):
+        self.items = list(initial[:_MAX_SKIP_LIST])
+        self.total = len(initial)
+
+    def add(self, path: str, reason: str) -> None:
+        self.total += 1
+        if len(self.items) < _MAX_SKIP_LIST:
+            self.items.append({"path": path, "reason": reason})
+
+    def report(self) -> list[dict[str, str]]:
+        extra = self.total - len(self.items)
+        return self.items + ([{"path": "(more)", "reason": f"{extra} more not listed"}] if extra > 0 else [])
+
+
+def _worker_count(cfg: DocumentsConfig) -> int:
+    return cfg.workers if cfg.workers > 0 else max(1, (os.cpu_count() or 2) - 1)
+
+
+def _results(zip_path: Path, members: list[_Member], cfg: DocumentsConfig) -> Iterator[dict[str, Any]]:
+    """Yield extraction results in zip order, inline or from a pool of spawned workers."""
+    workers = _worker_count(cfg)
+
+    def args(m: _Member) -> tuple:
+        fmt, _ = format_for(m.name)
+        return (str(zip_path), m.name, fmt or "", cfg.chunk_chars, cfg.max_file_seconds, cfg.max_file_chars)
+
+    if workers <= 1 or len(members) < cfg.parallel_min_members:
+        try:
+            for m in members:
+                yield process_member(*args(m))
+        finally:
+            close_zips()
+        return
+
+    ctx = multiprocessing.get_context("spawn")
+    pool = ProcessPoolExecutor(max_workers=workers, mp_context=ctx)
+    queue: deque[tuple[_Member, int]] = deque((m, 0) for m in members)
+    window: deque[tuple[_Member, int, Any]] = deque()
+    try:
+        while queue or window:
+            # After a crash, run the suspects one at a time so only the guilty file is lost.
+            limit = 1 if queue and queue[0][1] > 0 else workers * 3
+            while queue and len(window) < limit:
+                m, attempt = queue.popleft()
+                window.append((m, attempt, pool.submit(process_member, *args(m))))
+            m, attempt, fut = window.popleft()
+            try:
+                yield fut.result()
+            except BrokenProcessPool:
+                logger.warning("extraction worker crashed on or near %s", m.name)
+                pool.shutdown(wait=False, cancel_futures=True)
+                pool = ProcessPoolExecutor(max_workers=workers, mp_context=ctx)
+                suspects = [(m, attempt)] + [(w[0], w[1]) for w in window]
+                window.clear()
+                for sm, sattempt in reversed(suspects):
+                    if sattempt == 0:
+                        queue.appendleft((sm, 1))
+                    else:
+                        yield {"name": sm.name, "fmt": "", "chunks": [], "notes": [], "error": "extraction worker crashed"}
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def ingest_zip(
     store: DocumentStore,
     zip_path: Path,
@@ -97,51 +177,73 @@ def ingest_zip(
     name: str,
     cfg: DocumentsConfig,
     progress: Callable[[dict[str, Any]], None] | None = None,
+    activate_early: bool = False,
 ) -> dict[str, Any]:
-    """Index a zip as a new document set. Returns the set summary; activation is separate."""
+    """Index a zip as a new document set and return its summary.
+
+    With ``activate_early`` the set replaces the active set at once and is searchable while
+    it indexes. Otherwise the caller activates it after it is ready.
+    """
     emit = progress or (lambda _p: None)
     if not zipfile.is_zipfile(zip_path):
         raise IngestRejected("upload is not a zip archive")
     t0 = time.monotonic()
     with zipfile.ZipFile(zip_path) as zf:
-        members, skipped = plan_members(zf, cfg)
-        set_id = store.create_set(name)
-        emit({"state": "indexing", "set_id": set_id, "done": 0, "total": len(members), "current": ""})
-        chunk_total = 0
-        indexed_files = 0
-        try:
-            for i, member in enumerate(members, 1):
-                emit({"state": "indexing", "set_id": set_id, "done": i - 1, "total": len(members), "current": member.name})
-                fmt, _ = format_for(member.name)
-                try:
-                    data = zf.read(member.name)
-                    res = extract(fmt or "", data, chunk_chars=cfg.chunk_chars)
-                except Exception as exc:  # noqa: BLE001 - one bad file must not fail the set
-                    logger.warning("could not read %s: %s", member.name, exc)
-                    skipped.append({"path": member.name, "reason": f"could not read: {str(exc)[:160]}"})
-                    continue
-                for note in res.notes:
-                    skipped.append({"path": member.name, "reason": f"note: {note}"})
-                chunks = pack(res.items, cfg.chunk_chars)
+        members, skipped_list = plan_members(zf, cfg)
+    skips = _Skips(skipped_list)
+    sizes = {m.name: m.size for m in members}
+    set_id = store.create_set(name, expected_files=len(members), activate=activate_early)
+    chunk_total = indexed_files = done = batch = 0
+    last_commit = last_emit = time.monotonic()
+
+    def report(state: str, current: str, *, force: bool = False) -> None:
+        nonlocal last_emit
+        now = time.monotonic()
+        if force or now - last_emit >= 0.5:
+            last_emit = now
+            emit({"state": state, "set_id": set_id, "done": done, "total": len(members), "current": current,
+                  "files_indexed": indexed_files, "chunks": chunk_total})
+
+    report("indexing", "", force=True)
+    try:
+        for res in _results(zip_path, members, cfg):
+            done += 1
+            member_name = res["name"]
+            if res["error"]:
+                logger.warning("could not read %s: %s", member_name, res["error"])
+                skips.add(member_name, f"could not read: {res['error']}")
+            else:
+                for note in res["notes"]:
+                    skips.add(member_name, f"note: {note}")
+                chunks = res["chunks"]
                 if not chunks:
-                    skipped.append({"path": member.name, "reason": "no extractable text"})
-                    continue
-                chunk_total += len(chunks)
-                if chunk_total > cfg.max_chunks:
-                    raise IngestRejected(f"document set exceeds {cfg.max_chunks} sections")
-                store.add_document(set_id, member.name, fmt or "", member.size, chunks)
-                indexed_files += 1
-            emit({"state": "indexing", "set_id": set_id, "done": len(members), "total": len(members), "current": ""})
-            ready = indexed_files > 0
-            store.finish_set(
-                set_id,
-                status="ready" if ready else "failed",
-                skipped=skipped,
-                error=None if ready else "no readable documents in the archive",
-            )
-        except Exception as exc:
-            store.discard_set(set_id)
-            raise IngestRejected(str(exc)) from exc
+                    skips.add(member_name, "no extractable text")
+                elif chunk_total + len(chunks) > cfg.max_chunks:
+                    skips.add("(rest of archive)", f"stopped at the {cfg.max_chunks} section limit")
+                    break
+                else:
+                    store.add_document(set_id, member_name, res["fmt"], sizes.get(member_name, 0), chunks, commit=False)
+                    chunk_total += len(chunks)
+                    indexed_files += 1
+                    batch += 1
+            if batch >= 300 or (batch and time.monotonic() - last_commit >= 1.0):
+                store.commit()
+                batch, last_commit = 0, time.monotonic()
+            report("indexing", member_name)
+        store.commit()
+        report("indexing", "", force=True)
+        ready = indexed_files > 0
+        store.finish_set(
+            set_id,
+            status="ready" if ready else "failed",
+            skipped=skips.report(),
+            error=None if ready else "no readable documents in the archive",
+        )
+    except Exception as exc:
+        store.discard_set(set_id)
+        if isinstance(exc, IngestRejected):
+            raise
+        raise IngestRejected(str(exc)) from exc
     summary = store.get_set(set_id) or {}
     summary["seconds"] = round(time.monotonic() - t0, 2)
     return summary
@@ -172,14 +274,18 @@ class IngestJobs:
         job = self.status()
         return bool(job and job["state"] in ("queued", "indexing"))
 
-    def submit(self, upload: Path, name: str) -> dict[str, Any]:
+    def submit(self, upload: Path, name: str, *, delete_after: bool = True) -> dict[str, Any]:
         job_id = str(uuid4())
         with self._lock:
             if self._job and self._job["state"] in ("queued", "indexing"):
-                upload.unlink(missing_ok=True)
+                if delete_after:
+                    upload.unlink(missing_ok=True)
                 raise IngestRejected("another document set is still indexing")
-            self._job = {"id": job_id, "state": "queued", "name": name, "done": 0, "total": 0, "current": "", "set_id": None, "error": None, "skipped": []}
-        threading.Thread(target=self._run, args=(job_id, upload, name), name="doc-ingest", daemon=True).start()
+            self._job = {
+                "id": job_id, "state": "queued", "name": name, "done": 0, "total": 0, "current": "",
+                "set_id": None, "error": None, "skipped": [], "files_indexed": 0, "chunks": 0,
+            }
+        threading.Thread(target=self._run, args=(job_id, upload, name, delete_after), name="doc-ingest", daemon=True).start()
         return self.status() or {}
 
     def _update(self, **fields: Any) -> None:
@@ -189,22 +295,25 @@ class IngestJobs:
             snap = dict(self._job) if self._job else {}
         self.on_event({"type": "documents", **snap})
 
-    def _run(self, job_id: str, upload: Path, name: str) -> None:
+    def _run(self, job_id: str, upload: Path, name: str, delete_after: bool) -> None:
         try:
             def progress(p: dict[str, Any]) -> None:
-                self._update(state=p["state"], done=p["done"], total=p["total"], current=p["current"], set_id=p["set_id"])
+                self._update(
+                    state=p["state"], done=p["done"], total=p["total"], current=p["current"], set_id=p["set_id"],
+                    files_indexed=p.get("files_indexed", 0), chunks=p.get("chunks", 0),
+                )
 
-            summary = ingest_zip(self.store, upload, name=name, cfg=self.cfg, progress=progress)
+            summary = ingest_zip(self.store, upload, name=name, cfg=self.cfg, progress=progress, activate_early=True)
             if summary.get("status") == "ready":
-                self.store.activate_set(summary["id"])
-                self._update(state="ready", set_id=summary["id"], skipped=summary.get("skipped", []), current="")
+                self._update(state="ready", set_id=summary["id"], skipped=summary.get("skipped", [])[:50], current="")
             else:
                 self.store.discard_set(summary["id"])
-                self._update(state="failed", error=summary.get("error") or "indexing failed", skipped=summary.get("skipped", []), current="")
+                self._update(state="failed", error=summary.get("error") or "indexing failed", skipped=summary.get("skipped", [])[:50], current="")
         except IngestRejected as exc:
             self._update(state="failed", error=str(exc), current="")
         except Exception as exc:  # noqa: BLE001 - surface any unexpected failure to the UI
             logger.exception("document ingest failed")
             self._update(state="failed", error=f"internal error: {type(exc).__name__}", current="")
         finally:
-            upload.unlink(missing_ok=True)
+            if delete_after:
+                upload.unlink(missing_ok=True)

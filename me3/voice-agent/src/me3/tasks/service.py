@@ -201,13 +201,22 @@ class TaskService:
             if not active:
                 return {"loaded": False, "hits": [], "note": "no document set is loaded"}
             limit = int(kwargs.get("limit") or self.documents_cfg.search_results)
-            hits = self.documents.search(kwargs.get("query") or "", limit=max(1, min(limit, 10)))
+            alts = kwargs.get("alternate_queries") or []
+            if isinstance(alts, str):
+                alts = [alts]
+            queries = [kwargs.get("query") or "", *[str(a) for a in alts if str(a).strip()][:3]]
+            limit = max(1, min(limit, 10))
+            if len(queries) > 1:
+                hits = self.documents.search_multi(queries, limit=limit)
+            else:
+                hits = self.documents.search(queries[0], limit=limit)
             return {
                 "loaded": True,
                 "document_set": active["name"],
+                "indexing": active.get("status") == "indexing",
                 "source_kind": "document",
                 "hits": hits,
-                "note": "" if hits else "no passage matched; try different words or doc_read a likely file",
+                "note": "" if hits else "no passage matched; retry with alternate_queries (synonyms, formal terms, related phrasings), then try the web",
             }
         if tool == "doc.read":
             file = (kwargs.get("file") or kwargs.get("path") or "").strip()

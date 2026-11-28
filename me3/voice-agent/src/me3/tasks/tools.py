@@ -163,17 +163,25 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "doc_search",
         "description": (
-            "Search the reference documents the owner loaded for this session (the document set "
-            "named in the system prompt). Returns matching passages with file name and location "
-            "(page, slide, sheet rows, lines). Call it first for any question the documents may "
-            "answer. Use the words the owner used; keep names, codes, and numbers exactly as "
-            "spoken. If nothing matches, try other words once, then say the documents do not "
-            "contain it."
+            "Search the reference documents the owner loaded (any industry or subject). Returns "
+            "matching passages with a file and location (page, slide, sheet rows, lines) used only "
+            "for doc_read; never say them aloud. Call it first for any question that is not about "
+            "timers, notes, jobs, publishing, or the clock. Put the owner's key words in query, "
+            "exactly as spoken for names, codes, and numbers. The owner often words things "
+            "differently from the documents, so also pass alternate_queries: up to 3 other "
+            "phrasings using synonyms, formal or technical terms, abbreviations, and likely "
+            "related words. If nothing relevant comes back, search again with different words "
+            "once, then use web_search."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
+                "alternate_queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Up to 3 alternative phrasings (synonyms, formal terms)",
+                },
                 "limit": {"type": "integer", "description": "Optional, 1 to 10"},
             },
             "required": ["query"],

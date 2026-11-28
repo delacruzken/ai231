@@ -23,7 +23,7 @@ from typing import Any
 
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -59,6 +59,11 @@ class OwnerProfileBody(BaseModel):
     locale: str | None = None
     preferences: dict | None = None
     approved: bool = True
+
+
+class DocumentImportBody(BaseModel):
+    file: str
+    name: str = ""
 
 
 class JobSubmitBody(BaseModel):
@@ -128,6 +133,9 @@ def create_app(controller: SessionController | None = None) -> FastAPI:
         ROOT / "workspaces" / "documents" / "uploads",
         on_event=broadcast,
     )
+
+    ctrl.tasks.documents.recover_interrupted()
+    import_dir = (ROOT / cfg.documents.import_dir).resolve()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -366,6 +374,48 @@ def create_app(controller: SessionController | None = None) -> FastAPI:
         try:
             return documents_jobs.submit(dest, label)
         except Exception as exc:  # IngestRejected: busy race or other refusal
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.put("/api/documents/raw", status_code=202)
+    async def put_documents_raw(request: Request, name: str = "documents", _: None = Depends(auth)):
+        """Stream a zip as the raw request body (curl --data-binary / -T). Cheaper than
+        multipart for a zip of about 1 GB; same caps and the same background indexing."""
+        if documents_jobs.busy():
+            raise HTTPException(status_code=409, detail="another document set is still indexing")
+        max_bytes = cfg.documents.max_upload_mb * 1024 * 1024
+        uploads = ROOT / "workspaces" / "documents" / "uploads"
+        uploads.mkdir(parents=True, exist_ok=True)
+        dest = uploads / f"{uuid4().hex}.zip"
+        written = 0
+        try:
+            with dest.open("wb") as out:
+                async for chunk in request.stream():
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise HTTPException(status_code=413, detail=f"upload exceeds {cfg.documents.max_upload_mb} MB")
+                    out.write(chunk)
+            with dest.open("rb") as fh:
+                if fh.read(4) not in (b"PK\x03\x04", b"PK\x05\x06"):
+                    raise HTTPException(status_code=400, detail="upload is not a zip archive")
+        except HTTPException:
+            dest.unlink(missing_ok=True)
+            raise
+        try:
+            return documents_jobs.submit(dest, (name or "documents").strip()[:80] or "documents")
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/documents/import", status_code=202)
+    def post_documents_import(body: DocumentImportBody, _: None = Depends(auth)):
+        """Index a zip already on this machine. Only files inside the configured import
+        directory are accepted; the file is left in place."""
+        target = (import_dir / body.file).resolve()
+        if import_dir not in target.parents or not target.is_file():
+            raise HTTPException(status_code=404, detail="no such file in the import directory")
+        label = (body.name or target.stem).strip()[:80] or "documents"
+        try:
+            return documents_jobs.submit(target, label, delete_after=False)
+        except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/documents")

@@ -11,6 +11,7 @@ from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from me3.conversation.live_facts import is_session_local, is_time_sensitive, needs_live_web_evidence
+from me3.documents.store import content_terms, coverage
 from me3.tasks.tools import TOOL_DEFINITIONS, dispatch_tool
 
 logger = logging.getLogger("me3.conversation.llm")
@@ -25,6 +26,40 @@ class DocumentRouting:
     loaded: bool
     matches: bool
     set_name: str | None = None
+
+
+_SMALL_TALK = {
+    "hello", "hi", "hey", "there", "thanks", "thank", "okay", "ok", "yes", "no", "yeah", "please",
+    "good", "morning", "afternoon", "evening", "night", "bye", "goodbye", "great", "nice", "cool",
+    "sure", "right", "well", "um", "uh", "so", "kaki",
+}
+
+
+def should_search_documents(user: str, routing: DocumentRouting | None) -> bool:
+    """Search the loaded documents for any substantive question that is not about this
+    session's own state (timers, notes, jobs, clock). Chit-chat with under two content words
+    skips the search so a greeting does not cost a tool round."""
+    if not routing or not routing.loaded or is_session_local(user):
+        return False
+    return routing.matches or len([t for t in content_terms(user) if t not in _SMALL_TALK]) >= 2
+
+
+_WEAK_COVERAGE = 0.4
+
+
+def doc_search_is_weak(args: dict[str, Any], out: dict[str, Any]) -> bool:
+    """True when no hit covers the words of any formulation the model tried."""
+    hits = out.get("hits") or []
+    if not hits:
+        return True
+    formulations = [str(args.get("query") or ""), *[str(a) for a in (args.get("alternate_queries") or [])]]
+    best = 0.0
+    for q in formulations:
+        terms = content_terms(q)
+        for h in hits[:3]:
+            hay = f"{h.get('file', '')} {h.get('location', '')} {h.get('text', '')}"
+            best = max(best, coverage(terms, hay))
+    return best < _WEAK_COVERAGE
 
 
 def _next_forced_tool(done: list[dict[str, Any]], *, doc_first: bool, force_web: bool) -> str | None:
@@ -92,7 +127,7 @@ class MockLLM(BaseLLM):
 
         tool_results: list[dict[str, Any]] = []
         if tools_enabled and tool_executor:
-            if document_routing and document_routing.loaded and document_routing.matches and not is_session_local(user):
+            if should_search_documents(user, document_routing):
                 tool_results = [{"name": "doc_search", "result": tool_executor("doc_search", {"query": user})}]
             else:
                 tool_results = self._maybe_tools(user, tool_executor)
@@ -250,7 +285,7 @@ class MockLLM(BaseLLM):
                 hits = r.get("hits") or []
                 if hits:
                     top = hits[0]
-                    parts.append(f"In {top.get('file')}, {top.get('location')}: {(top.get('text') or '')[:160]}")
+                    parts.append(f"From the documents: {(top.get('text') or '')[:160]}")
                 else:
                     parts.append("The documents do not seem to contain that.")
             elif name in ("web_search", "web_fetch", "web_crawl"):
@@ -360,12 +395,7 @@ class AnthropicLLM(BaseLLM):
             if m.get("role") == "user" and isinstance(m.get("content"), str):
                 last_user = m["content"]
                 break
-        doc_first = bool(
-            document_routing
-            and document_routing.loaded
-            and document_routing.matches
-            and not is_session_local(last_user)
-        )
+        doc_first = should_search_documents(last_user, document_routing)
         # When the loaded documents match, they answer first; web is then required only for
         # explicitly time-sensitive wording (generic "What is...?" stays on the documents).
         if doc_first:
@@ -378,7 +408,9 @@ class AnthropicLLM(BaseLLM):
                 # Tool rounds need a high max_tokens budget: jobs_submit specifications
                 # easily exceed 120 tokens; that limit caused Haiku to skip the tool and
                 # only say "I'll submit…" without creating a job.
-                for round_i in range(4):
+                weak_doc_calls = 0
+                web_fallback = False
+                for round_i in range(6 if doc_first else 4):
                     with self._lock:
                         if tid in self._cancel:
                             return
@@ -392,7 +424,7 @@ class AnthropicLLM(BaseLLM):
                     # Force the next evidence tool the turn needs: documents first when the
                     # loaded set matches the question, then web search for live facts (so
                     # Haiku cannot answer stale world facts from training memory).
-                    forced = _next_forced_tool(tool_results_acc, doc_first=doc_first, force_web=force_web)
+                    forced = _next_forced_tool(tool_results_acc, doc_first=doc_first, force_web=force_web or web_fallback)
                     if forced:
                         kwargs["tool_choice"] = {"type": "tool", "name": forced}
                         logger.info("forcing %s turn=%s", forced, tid)
@@ -407,6 +439,13 @@ class AnthropicLLM(BaseLLM):
                                     return
                             out = tool_executor(tu.name, dict(tu.input or {}))
                             tool_results_acc.append({"name": tu.name, "result": out})
+                            if tu.name == "doc_search" and doc_search_is_weak(dict(tu.input or {}), out):
+                                # The documents did not cover the question. After alternate wordings
+                                # were already tried, or a second weak search, go to the web.
+                                weak_doc_calls += 1
+                                if (tu.input or {}).get("alternate_queries") or weak_doc_calls >= 2:
+                                    web_fallback = True
+                                    logger.info("weak document evidence; web fallback turn=%s", tid)
                             tool_result_blocks.append(
                                 {
                                     "type": "tool_result",

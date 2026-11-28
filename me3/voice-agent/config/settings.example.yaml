@@ -122,11 +122,17 @@ pending:
 
 documents:
   # MEX4 document set (zip upload). Untrusted input: caps are enforced at ingest.
-  max_upload_mb: 200
-  max_members: 500
-  max_member_mb: 100
-  max_uncompressed_mb: 800
+  # Sized for a check-day zip of about 1 GB of mixed documents.
+  max_upload_mb: 3072
+  max_members: 50000
+  max_member_mb: 200
+  max_uncompressed_mb: 8192
   max_compression_ratio: 200
-  max_chunks: 20000
+  max_chunks: 1500000
   chunk_chars: 900
   search_results: 5
+  workers: 0              # extraction processes; 0 = cpu count - 1
+  parallel_min_members: 40
+  max_file_seconds: 90
+  max_file_chars: 40000000
+  import_dir: workspaces/documents/incoming   # drop the zip here, then POST /api/documents/import

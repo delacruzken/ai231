@@ -122,13 +122,25 @@ class ConversationOrchestrator:
             document_set=self.document_set,
         )
 
+    @staticmethod
+    def _doc_key(summary: dict[str, Any] | None) -> tuple | None:
+        if not summary:
+            return None
+        files, expected = int(summary.get("file_count") or 0), int(summary.get("expected_files") or 0)
+        if summary.get("status") == "indexing":
+            return (summary.get("name"), "indexing", files * 10 // max(expected, files, 1))
+        return (summary.get("name"), summary.get("status"), files)
+
     def _document_routing(self, text: str) -> DocumentRouting:
-        """Whether the loaded document set has a lexical match for this turn (no keywords)."""
+        """Whether a document set is loaded for this turn. The model decides what to search;
+        an index probe per turn would cost latency on a set of a million sections."""
+        docs = getattr(self.tasks, "documents", None)
+        current = docs.active_summary() if docs is not None else None
+        if self._doc_key(current) != self._doc_key(self.document_set):
+            self.refresh_system_prompt()  # a set finished loading, or indexing moved on
         if not self.document_set:
             return DocumentRouting(loaded=False, matches=False)
-        docs = getattr(self.tasks, "documents", None)
-        matches = bool(docs.search(text, limit=1)) if docs is not None else False
-        return DocumentRouting(loaded=True, matches=matches, set_name=self.document_set.get("name"))
+        return DocumentRouting(loaded=True, matches=False, set_name=self.document_set.get("name"))
 
     def reset_listening(self) -> None:
         self.turn_taker.reset()

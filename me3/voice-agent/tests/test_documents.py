@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import time
 import zipfile
 from pathlib import Path
@@ -36,11 +37,14 @@ def _wait_for(jobs: IngestJobs, states: tuple[str, ...], timeout: float = 15.0) 
 # ---------- extraction ----------
 
 
-def test_format_detection_and_legacy_skip():
+def test_format_detection_covers_common_document_types():
     assert format_for("a/B.MD") == ("md", None)
     assert format_for("x.markdown") == ("md", None)
-    fmt, reason = format_for("old.doc")
-    assert fmt is None and "legacy" in reason and ".docx" in reason
+    assert format_for("old.doc") == ("doc", None)  # legacy: best-effort text scan
+    for path, fmt in [("a.htm", "html"), ("a.json", "json"), ("a.XML", "xml"), ("a.rtf", "rtf"),
+                      ("a.odt", "odt"), ("a.ods", "ods"), ("a.odp", "odp"), ("a.epub", "epub"),
+                      ("a.tsv", "tsv"), ("notes.log", "txt"), ("conf.yaml", "txt")]:
+        assert format_for(path) == (fmt, None), path
     fmt, reason = format_for("image.png")
     assert fmt is None and "unsupported" in reason
 
@@ -108,7 +112,7 @@ def test_zip_skips_symlinks_nested_archives_and_hidden_files(tmp_path: Path):
         z.writestr("inner.zip", b"PK")
         z.writestr(".DS_Store", b"\x00")
         z.writestr("__MACOSX/._keep.md", b"\x00")
-        z.writestr("old.doc", b"\xd0\xcf")
+        z.writestr("tool.exe", b"MZ")
     path = tmp_path / "mixed.zip"
     path.write_bytes(buf.getvalue())
     with zipfile.ZipFile(path) as zf:
@@ -118,7 +122,7 @@ def test_zip_skips_symlinks_nested_archives_and_hidden_files(tmp_path: Path):
     assert reasons["link.md"] == "symlink ignored"
     assert reasons["inner.zip"] == "nested archive not extracted"
     assert reasons[".DS_Store"] == "hidden or system file"
-    assert "legacy" in reasons["old.doc"]
+    assert "unsupported" in reasons["tool.exe"]
 
 
 def test_zip_enforces_member_and_ratio_limits(tmp_path: Path):
@@ -319,9 +323,9 @@ def test_session_local_turn_is_not_routed_to_documents():
     assert "tool_choice" not in fake.calls[0]
 
 
-def test_no_document_match_leaves_routing_to_the_model():
+def test_chit_chat_does_not_force_a_document_search():
     llm, fake = _llm_with([_final("Hello there.")])
-    _run(llm, "I just want to chat about nothing in particular", DocumentRouting(True, False, "pack"))
+    _run(llm, "Hello there", DocumentRouting(True, False, "pack"))
     assert "tool_choice" not in fake.calls[0]
 
 
@@ -338,7 +342,7 @@ def test_mock_llm_answers_from_document_hit(tmp_path: Path):
         document_routing=DocumentRouting(True, True, "pack"),
     )
     spoken = "".join(c.text for c in chunks if c.text)
-    assert "handbook.md" in spoken or "memo" in spoken or "pricing.csv" in spoken
+    assert "warranty period is 24 months" in spoken and "handbook" not in spoken
     svc.close()
 
 
@@ -346,15 +350,210 @@ def test_persona_adds_document_first_rules_only_when_loaded():
     plain = build_system_prompt()
     assert "Reference documents" not in plain
     loaded = build_system_prompt(
-        document_set={"name": "Q3 pack", "file_count": 2, "files": ["sales/pricing.csv", "docs/memo.docx"]}
+        document_set={
+            "name": "Q3 pack",
+            "status": "ready",
+            "file_count": 2,
+            "formats": {"csv": 1, "docx": 1},
+            "folders": ["sales", "docs"],
+        }
     )
     assert "Reference documents" in loaded
     assert "call doc_search first" in loaded
-    assert "sales/pricing.csv" in loaded
-    assert "Never answer document questions from training" in loaded
+    assert "Top-level folders: sales, docs" in loaded
+    assert "Never say file names" in loaded
+    assert "Never answer from training memory" in loaded
+    assert "Indexing is still running" not in loaded
+
+
+def test_persona_flags_partial_index_and_never_lists_files():
+    prompt = build_system_prompt(
+        document_set={
+            "name": "big",
+            "status": "indexing",
+            "file_count": 40,
+            "expected_files": 900,
+            "formats": {"pdf": 40},
+            "folders": [],
+            "files": ["secret/path/report.pdf"],
+        }
+    )
+    assert "40 of 900 files done" in prompt
+    assert "report.pdf" not in prompt
 
 
 def test_job_status_is_safe_before_any_upload(tmp_path: Path):
     jobs = IngestJobs(DocumentStore(tmp_path / "e.db"), DocumentsConfig(), tmp_path / "u")
     assert jobs.status() is None
     assert jobs.busy() is False
+
+
+# ---------- more formats ----------
+
+
+def _odf(fmt: str, body: str) -> bytes:
+    ns = ('xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+          'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+          'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+          'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("content.xml", f'<?xml version="1.0"?><office:document-content {ns}><office:body>{body}</office:body></office:document-content>')
+    return buf.getvalue()
+
+
+def test_extract_html_json_xml_rtf_tsv():
+    page = b"<html><head><title>T</title><style>p{}</style></head><body><h1>Refund policy</h1><p>Refunds take <b>14</b> days.</p><script>x=1</script></body></html>"
+    text = pack(extract("html", page, chunk_chars=900).items, 900)[0][1]
+    assert "Refunds take 14 days." in text and "x=1" not in text
+
+    js = b'{"clinic": {"hours": "08:00-17:00", "staff": [{"name": "Dr Reyes", "role": "pediatrician"}]}}'
+    text = pack(extract("json", js, chunk_chars=900).items, 900)[0][1]
+    assert "clinic.hours: 08:00-17:00" in text and "clinic.staff[0].name: Dr Reyes" in text
+
+    xml = b"<root><item><sku>A-1</sku><price>19.50</price></item></root>"
+    text = pack(extract("xml", xml, chunk_chars=900).items, 900)[0][1]
+    assert "sku: A-1" in text and "price: 19.50" in text
+
+    rtf = rb"{\rtf1\ansi{\fonttbl{\f0 Arial;}}\f0 Quarterly revenue was \b 4.2 million\b0 .\par Next line.}"
+    text = pack(extract("rtf", rtf, chunk_chars=900).items, 900)[0][1]
+    assert "Quarterly revenue was 4.2 million" in text and "fonttbl" not in text and "Arial" not in text
+
+    tsv = extract("tsv", b"Name\tQty\nBolt\t40\n", chunk_chars=900)
+    assert "Name: Bolt | Qty: 40" in pack(tsv.items, 900)[0][1]
+
+
+def test_extract_opendocument_and_epub():
+    odt = _odf("odt", "<office:text><text:h>Intro</text:h><text:p>Torque is <text:span>35 Nm</text:span>.</text:p></office:text>")
+    assert "Torque is 35 Nm." in pack(extract("odt", odt, chunk_chars=900).items, 900)[0][1]
+
+    odp = _odf("odp", '<office:presentation><draw:page draw:name="a"><text:p>Launch Q3</text:p></draw:page></office:presentation>')
+    items = extract("odp", odp, chunk_chars=900).items
+    assert items[0][0] == "slide 1" and "Launch Q3" in items[0][1]
+
+    ods = _odf("ods", '<office:spreadsheet><table:table table:name="Stock"><table:table-row><table:table-cell><text:p>Item</text:p></table:table-cell>'
+               '<table:table-cell><text:p>Qty</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell><text:p>Bolt</text:p></table:table-cell>'
+               '<table:table-cell><text:p>40</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet>')
+    text = pack(extract("ods", ods, chunk_chars=900).items, 900)[0][1]
+    assert "Item: Bolt" in text and "Qty: 40" in text
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("OEBPS/ch1.xhtml", "<html><body><p>Call me Ishmael.</p></body></html>")
+    items = extract("epub", buf.getvalue(), chunk_chars=900).items
+    assert "Call me Ishmael." in items[0][1] and items[0][0].startswith("chapter 1")
+
+
+def test_legacy_binary_scan_recovers_words_and_flags_best_effort():
+    blob = b"\xd0\xcf\x11\xe0" + b"\x00" * 40 + b"The warranty period is twenty four months.\r" + b"\x01\x02" + "Spare parts: Zebra".encode("utf-16le") + b"\x00" * 8
+    res = extract("doc", blob, chunk_chars=900)
+    text = pack(res.items, 900)[0][1]
+    assert "warranty period is twenty four months" in text and "Spare parts: Zebra" in text
+    assert any("best-effort" in n for n in res.notes)
+
+
+def test_extract_enforces_text_cap_and_streams_big_sheets():
+    big = "\n\n".join(f"Paragraph number {i} " + "word " * 40 for i in range(400)).encode()
+    res = extract("txt", big, chunk_chars=900, max_file_chars=20_000)
+    assert sum(len(t) for _l, t in res.items) <= 20_000 + 900
+    assert any("capped" in n for n in res.notes)
+
+    rows = [["Id", "Qty"]] + [[f"R{i}", i] for i in range(1, 2001)]
+    xlsx = extract("xlsx", _xlsx({"Big": rows}), chunk_chars=900)
+    joined = "\n".join(t for _l, t in xlsx.items)
+    assert "Id: R2000 | Qty: 2000" in joined
+
+
+# ---------- scale: store, parallel ingest, retrieval ----------
+
+
+def _many_files_zip(path: Path, n: int) -> Path:
+    files = {f"dept{i % 7}/note{i}.md": f"# Note {i}\n\nRoutine filler about scheduling item {i}.".encode() for i in range(n)}
+    files["dept3/special.md"] = b"The turbine overhaul interval is 8000 flight hours."
+    files["bad.pdf"] = b"%PDF-1.4 not really a pdf"
+    return _zip(path, files)
+
+
+def test_parallel_ingest_matches_inline_and_survives_a_bad_file(tmp_path: Path):
+    z = _many_files_zip(tmp_path / "many.zip", 60)
+    inline_store = DocumentStore(tmp_path / "a.db")
+    a = ingest_zip(inline_store, z, name="inline", cfg=DocumentsConfig(workers=1))
+    pooled_store = DocumentStore(tmp_path / "b.db")
+    events: list[dict[str, Any]] = []
+    b = ingest_zip(pooled_store, z, name="pool", cfg=DocumentsConfig(workers=2, parallel_min_members=10),
+                   progress=events.append, activate_early=True)
+    for res in (a, b):
+        assert res["status"] == "ready" and res["file_count"] == 61, res
+        assert any(s["path"] == "bad.pdf" for s in res["skipped"])
+    assert a["chunk_count"] == b["chunk_count"]
+    assert events[-1]["done"] == events[-1]["total"] == 62
+    assert pooled_store.search("turbine overhaul interval")[0]["file"] == "dept3/special.md"
+    inline_store.close()
+    pooled_store.close()
+
+
+def test_set_is_searchable_while_indexing_and_summary_has_no_file_names(tmp_path: Path):
+    store = DocumentStore(tmp_path / "w.db")
+    set_id = store.create_set("big pack", expected_files=3, activate=True)
+    store.add_document(set_id, "secret/plan.md", "md", 10, [("lines 1-2", "The reactor coolant limit is 310 degrees.")], commit=False)
+    assert store.search("coolant limit")[0]["file"] == "secret/plan.md", "visible before commit"
+    store.commit()
+    summary = store.active_summary()
+    assert summary["status"] == "indexing" and summary["expected_files"] == 3 and summary["file_count"] == 1
+    assert "plan.md" not in json.dumps(summary)
+    assert store.recover_interrupted() == 1
+    assert store.active_summary()["status"] == "ready"
+    store.close()
+
+
+def test_search_multi_finds_vocabulary_mismatch_via_alternate_wording(tmp_path: Path):
+    store = DocumentStore(tmp_path / "m.db")
+    set_id = store.create_set("hr", activate=True)
+    store.add_document(set_id, "hr/policy.md", "md", 1, [
+        ("lines 1-3", "Annual leave entitlement: regular employees receive 20 days of paid vacation."),
+        ("lines 4-6", "The office kitchen is cleaned every Friday by the facilities team."),
+    ])
+    assert store.search("how much time off do staff get") == [] or "leave" not in store.search("how much time off do staff get")[0]["text"]
+    hits = store.search_multi(["how much time off do staff get", "annual leave entitlement days vacation"])
+    assert hits and "20 days" in hits[0]["text"]
+    store.close()
+
+
+def test_doc_search_tool_accepts_alternate_queries(tmp_path: Path):
+    svc = TaskService(db_path=tmp_path / "t.db", force_mock_retrieval=True, documents_cfg=DocumentsConfig())
+    s = ingest_zip(svc.documents, _many_files_zip(tmp_path / "x.zip", 12), name="pack", cfg=DocumentsConfig(workers=1))
+    svc.documents.activate_set(s["id"])
+    out = dispatch_tool(svc, "doc_search", {"query": "engine servicing schedule", "alternate_queries": ["turbine overhaul interval hours"]}, turn_id="a1")
+    assert out["ok"] and "dept3/special.md" in [h["file"] for h in out["hits"]]
+    svc.close()
+
+
+def test_weak_document_evidence_falls_back_to_web_search():
+    weak = {"ok": True, "hits": [{"file": "a.md", "location": "line 1", "text": "unrelated cafeteria menu"}]}
+
+    def executor(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return weak if name == "doc_search" else {"ok": True, "evidence": []}
+
+    llm, fake = _llm_with([
+        _tool_use("doc_search", {"query": "gold coast timeshare occupancy", "alternate_queries": ["resort occupancy rate"]}, 1),
+        _tool_use("web_search", {"query": "gold coast occupancy"}, 2),
+        _final("The documents do not cover it; the web says about 70 percent."),
+    ])
+    chunks = llm.stream([{"role": "user", "content": "What is the occupancy at the Gold Coast resort?"}], "system",
+                        turn_id="w1", tools_enabled=True, tool_executor=executor,
+                        document_routing=DocumentRouting(True, False, "pack"))
+    spoken = "".join(c.text for c in chunks if c.text)
+    assert fake.calls[1]["tool_choice"] == {"type": "tool", "name": "web_search"}
+    assert "70 percent" in spoken
+
+
+def test_good_document_evidence_does_not_trigger_web_fallback():
+    strong = {"ok": True, "hits": [{"file": "a.md", "location": "line 1", "text": "Overtime pay rate is 1.25 times the hourly rate."}]}
+    llm, fake = _llm_with([
+        _tool_use("doc_search", {"query": "overtime pay rate", "alternate_queries": ["extra hours wage multiplier"]}, 1),
+        _final("1.25 times."),
+    ])
+    chunks = llm.stream([{"role": "user", "content": "How is overtime paid?"}], "system", turn_id="w2",
+                        tools_enabled=True, tool_executor=lambda n, a: strong, document_routing=DocumentRouting(True, False, "pack"))
+    "".join(c.text for c in chunks if c.text)
+    assert "tool_choice" not in fake.calls[1]
