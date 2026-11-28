@@ -557,3 +557,12 @@ def test_good_document_evidence_does_not_trigger_web_fallback():
                         tools_enabled=True, tool_executor=lambda n, a: strong, document_routing=DocumentRouting(True, False, "pack"))
     "".join(c.text for c in chunks if c.text)
     assert "tool_choice" not in fake.calls[1]
+
+
+def test_long_text_split_keeps_a_straddling_fact_whole_in_one_chunk():
+    fact = "The calibration interval for the Orion43 valve assembly is 2184 operating hours."
+    for pad in range(0, 120, 7):  # slide the fact across the 900 character boundary
+        text = ("Filler sentence number one is here. " * 25)[: 800 + pad] + " " + fact + " " + "Trailing words follow here. " * 30
+        res = extract("txt", text.encode(), chunk_chars=900)
+        chunks = pack(res.items, 900)
+        assert any(fact in c for _loc, c in chunks), pad

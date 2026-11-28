@@ -11,6 +11,7 @@ Sized for check-day material of about 1 GB zipped:
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -30,6 +31,8 @@ STOPWORDS = {
 _STOP = STOPWORDS
 _ACTIVE = "active = 1 AND status IN ('ready', 'indexing')"
 _RRF_K = 60
+_COVERAGE_WEIGHT = 2.0
+_COMMON_DF = 3000  # a word in this many sections or more is 'common' for candidate selection
 
 
 def _utcnow() -> str:
@@ -51,13 +54,49 @@ def fts_query(text: str) -> str:
     return " OR ".join(f'"{w}"' for w in content_terms(text))
 
 
+def term_pattern(term: str) -> re.Pattern[str]:
+    """Word-boundary match for a term. Codes and numbers must match whole; plain words match
+    as a prefix of their stem, so plurals and tenses count ('service' finds 'services')."""
+    if any(ch.isdigit() for ch in term):
+        return re.compile(r"\b" + re.escape(term) + r"\b")
+    return re.compile(r"\b" + re.escape(term[: max(4, len(term) - 2)]))
+
+
 def coverage(terms: list[str], text: str) -> float:
-    """Fraction of ``terms`` found in ``text`` (prefix match, so plurals and tenses count)."""
+    """Fraction of ``terms`` found in ``text``."""
     if not terms:
         return 1.0
     low = (text or "").lower()
-    hit = sum(1 for t in terms if t[: max(4, len(t) - 2)] in low)
-    return hit / len(terms)
+    return sum(1 for t in terms if term_pattern(t).search(low)) / len(terms)
+
+
+def _rerank(
+    hits: list[dict[str, Any]],
+    rows: list[sqlite3.Row],
+    terms: list[str],
+    freq: dict[str, int],
+    total: int,
+) -> list[dict[str, Any]]:
+    """Blend bm25 with rare-term coverage. bm25 length-normalizes, so a short passage with
+    some of the words can outrank the passage holding all of them, including the one rare
+    word (a code, a name) that identifies what the owner asked about. Coverage weighted by
+    inverse document frequency restores that."""
+    if len(hits) < 2:
+        return hits
+    idf = {t: math.log((total + 1) / (max(freq.get(t, 0), 1) + 0.5)) for t in terms if freq.get(t, 0) > 0}
+    if not idf:
+        return hits
+    full = sum(idf.values())
+    patterns = {t: term_pattern(t) for t in idf}
+    bm = [h["score"] for h in hits]
+    top = max(bm) or 1.0
+    scored = []
+    for h, r in zip(hits, rows):
+        low = f"{r['file']} {r['text']}".lower()
+        cov = sum(w for t, w in idf.items() if patterns[t].search(low)) / full
+        scored.append((h["score"] / top + _COVERAGE_WEIGHT * cov, h))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [h for _s, h in scored]
 
 
 class DocumentStore:
@@ -279,27 +318,74 @@ class DocumentStore:
             self._summary_cache = (key, summary)
             return dict(summary)
 
+    def _doc_freq(self, term: str) -> int:
+        """Number of sections containing ``term``, counted only up to ``_COMMON_DF``."""
+        return self.conn.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM doc_fts WHERE doc_fts MATCH ? LIMIT ?)",
+            (f'"{term}"', _COMMON_DF),
+        ).fetchone()[0]
+
+    def _match_expression(self, terms: list[str]) -> tuple[list[str], dict[str, int]]:
+        """FTS expressions to try, best first. Scoring every section that contains an everyday
+        word costs hundreds of milliseconds on a big index, so candidates come from the
+        selective words and bm25 still ranks them with all words. Words that occur nowhere
+        are dropped; all-common queries try the conjunction before the full disjunction."""
+        freq = {t: self._doc_freq(t) for t in terms}
+        present = [t for t in terms if freq[t] > 0]
+        if not present:
+            return [], freq
+        quoted = {t: f'"{t}"' for t in present}
+        everything = " OR ".join(quoted.values())
+        selective = [t for t in present if freq[t] < _COMMON_DF]
+        if not selective:
+            return ([" AND ".join(quoted.values()), everything] if len(present) > 1 else [everything]), freq
+        if len(selective) == len(present):
+            return [everything], freq
+        return [f"({' OR '.join(quoted[t] for t in selective)}) AND ({everything})"], freq
+
     def search(self, query: str, *, limit: int = 5, max_chars: int = 900) -> list[dict[str, Any]]:
-        q = fts_query(query)
-        if not q:
+        terms = content_terms(query)
+        if not terms:
             return []
         with self._lock:
             active = self._active_row()
             if not active:
                 return []
-            rows = self.conn.execute(
-                """
-                SELECT c.id AS chunk_id, d.path AS file, d.format AS format, c.location AS location,
-                       c.text AS text, bm25(doc_fts) AS score
-                FROM doc_fts
-                JOIN doc_chunks c ON c.id = doc_fts.rowid
-                JOIN documents d ON d.id = c.document_id
-                WHERE doc_fts MATCH ? AND c.set_id = ?
-                ORDER BY score
-                LIMIT ?
-                """,
-                (q, active["id"], int(limit)),
-            ).fetchall()
+            rows: list[sqlite3.Row] = []
+            exprs, freq = self._match_expression(terms)
+            pool = max(int(limit) * 40, 200)
+            for q in exprs:
+                rows = self._run_match(q, active["id"], pool)
+                if len(rows) >= min(limit, 3):
+                    break
+            total = self.conn.execute("SELECT COALESCE(MAX(id), 1) FROM doc_chunks").fetchone()[0]
+        hits = self._hits(rows, max_chars)
+        return _rerank(hits, rows, terms, freq, total)[: int(limit)]
+
+    def _run_match(self, q: str, set_id: str, limit: int) -> list[sqlite3.Row]:
+        # FTS first, then join in that order (CROSS JOIN pins it, +set_id keeps the planner off the
+        # set_id index): a plain JOIN lets SQLite scan every chunk and re-run the MATCH per row,
+        # which is quadratic on a large index (minutes, not milliseconds).
+        return self.conn.execute(
+            """
+            WITH m AS MATERIALIZED (
+                SELECT rowid AS id, bm25(doc_fts) AS score FROM doc_fts
+                WHERE doc_fts MATCH ? ORDER BY score LIMIT ?
+            )
+            SELECT c.id AS chunk_id, d.path AS file, d.format AS format, c.location AS location,
+                   c.text AS text, m.score AS score
+            FROM m
+            CROSS JOIN doc_chunks c ON c.id = m.id
+            CROSS JOIN documents d ON d.id = c.document_id
+            WHERE +c.set_id = ?
+            ORDER BY m.score
+            LIMIT ?
+            """,
+            (q, max(int(limit) * 40, 200), set_id, int(limit)),
+        ).fetchall()
+
+    @staticmethod
+    def _hits(rows: list[sqlite3.Row], max_chars: int) -> list[dict[str, Any]]:
         return [
             {
                 "chunk_id": r["chunk_id"],

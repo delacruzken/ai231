@@ -82,17 +82,40 @@ def _decode(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+_OVERLAP = 150
+
+
+def _cut_point(rest: str, limit: int) -> tuple[int, bool]:
+    """Where to cut ``rest`` near ``limit``. Prefer a line break, then a sentence end, then a
+    space. The flag says the cut is clean (between lines), so no overlap is needed."""
+    floor = limit // 2
+    nl = rest.rfind("\n", floor, limit)
+    if nl > 0:
+        return nl, True
+    best = max(rest.rfind(". ", floor, limit), rest.rfind("? ", floor, limit), rest.rfind("! ", floor, limit))
+    if best > 0:
+        return best + 1, False
+    sp = rest.rfind(" ", floor, limit)
+    return (sp if sp > 0 else limit), False
+
+
 def _split_long(label: str, text: str, limit: int) -> list[tuple[str, str]]:
+    """Split text into pieces of at most ``limit`` characters. A mid-sentence cut overlaps the
+    next piece by a short tail, so a fact that straddles the cut is whole in one of them."""
     text = text.strip()
     if len(text) <= limit:
         return [(label, text)] if text else []
     out: list[tuple[str, str]] = []
     rest = text
     while len(rest) > limit:
-        cut = rest.rfind(" ", 0, limit)
-        cut = cut if cut > limit // 2 else limit
+        cut, clean = _cut_point(rest, limit)
         out.append((label, rest[:cut].strip()))
-        rest = rest[cut:].strip()
+        nxt = rest[cut:]
+        if not clean and cut > _OVERLAP * 2:
+            start = rest.find(" ", cut - _OVERLAP, cut)
+            if start > 0:
+                nxt = rest[start:]
+        rest = nxt.strip()
     if rest:
         out.append((label, rest))
     return out
