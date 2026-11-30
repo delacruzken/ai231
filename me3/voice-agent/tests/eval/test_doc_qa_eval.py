@@ -30,7 +30,7 @@ def test_offline_retrieval_finds_expected_files_and_facts():
     with tempfile.TemporaryDirectory() as tmp:
         store = h.build_store(Path(tmp) / "eval.db", Path(tmp) / "pack.zip")
         try:
-            results = h.run_offline(store)
+            results = h.run_offline(store, h.QUESTIONS)
         finally:
             store.close()
     failed = [r for r in results if not r["ok"]]
@@ -66,3 +66,22 @@ def test_live_document_answers_meet_threshold():
     assert summary["pass_rate"] is not None and summary["pass_rate"] >= 0.8, (summary, runs)
     for case_id, rs in runs.items():
         assert any(r["ok"] for r in rs), (case_id, [r["reply"] for r in rs])
+
+
+def test_industry_suite_is_well_formed_and_literal_retrieval_mostly_works():
+    from doc_corpus_industries import INDUSTRY_FILES, INDUSTRY_QUESTIONS, build_industry_corpus
+
+    ids = [q["id"] for q in INDUSTRY_QUESTIONS]
+    assert len(ids) == len(set(ids))
+    for q in INDUSTRY_QUESTIONS:
+        for f in q.get("files", []):
+            assert f in INDUSTRY_FILES, (q["id"], f)
+    with tempfile.TemporaryDirectory() as tmp:
+        store = h.build_store(Path(tmp) / "i.db", Path(tmp) / "i.zip", lambda p: build_industry_corpus(p, filler_mb=2))
+        try:
+            results = h.run_offline(store, INDUSTRY_QUESTIONS)
+        finally:
+            store.close()
+    # Paraphrased questions can miss on literal words; the model's alternate queries cover
+    # those live. Questions that share words with the document must be found.
+    assert sum(r["ok"] for r in results) >= 12, [r["id"] for r in results if not r["ok"]]

@@ -170,8 +170,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "exactly as spoken for names, codes, and numbers. The owner often words things "
             "differently from the documents, so also pass alternate_queries: up to 3 other "
             "phrasings using synonyms, formal or technical terms, abbreviations, and likely "
-            "related words. If nothing relevant comes back, search again with different words "
-            "once, then use web_search."
+            "related words. When the owner describes something loosely, name the specific "
+            "technical, legal, medical, or trade term for it in the alternates (what a "
+            "document about that subject would actually call it). If the passages returned are "
+            "not about the question, search again with different, more specific terms once, "
+            "then use web_search."
         ),
         "input_schema": {
             "type": "object",

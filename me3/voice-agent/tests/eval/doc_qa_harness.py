@@ -150,16 +150,24 @@ def _has_fact(fact: str | list[str], normalized_text: str) -> bool:
     return any(_norm(f) in normalized_text for f in forms)
 
 
-def build_store(db_path: Path, zip_path: Path):
+def suite(name: str):
+    """(zip builder, questions) for a suite: 'harbor' (one company) or 'industries' (16 domains)."""
+    if name == "industries":
+        from doc_corpus_industries import INDUSTRY_QUESTIONS, build_industry_corpus
+
+        return build_industry_corpus, INDUSTRY_QUESTIONS
+    return build_eval_corpus, QUESTIONS
+
+
+def build_store(db_path: Path, zip_path: Path, builder=build_eval_corpus):
     from me3.documents.ingest import ingest_zip
     from me3.documents.store import DocumentStore
 
-    build_eval_corpus(zip_path)
+    builder(zip_path)
     store = DocumentStore(db_path)
-    summary = ingest_zip(store, zip_path, name="Harbor Lane eval pack", cfg=DocumentsConfig())
+    summary = ingest_zip(store, zip_path, name="eval pack", cfg=DocumentsConfig(), activate_early=True)
     if summary.get("status") != "ready":
         raise SystemExit(f"eval corpus failed to index: {summary.get('error')}")
-    store.activate_set(summary["id"])
     return store
 
 
@@ -186,8 +194,8 @@ def offline_check(store, case: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_offline(store) -> list[dict[str, Any]]:
-    return [offline_check(store, c) for c in QUESTIONS]
+def run_offline(store, questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [offline_check(store, c) for c in questions]
 
 
 def build_runtime(db_path: Path):
@@ -266,14 +274,16 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--runs", type=int, default=2, help="live runs per question")
+    parser.add_argument("--suite", choices=["harbor", "industries"], default="harbor")
     parser.add_argument("--no-live", action="store_true", help="offline retrieval checks only")
     parser.add_argument("--out", default="", help="JSON output path (default artifacts/evals/...)")
     args = parser.parse_args(argv)
 
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "doc_eval.db"  # one database: the tool service must see the indexed set
-        store = build_store(db, Path(tmp) / "eval_pack.zip")
-        offline = run_offline(store)
+        builder, questions = suite(args.suite)
+        store = build_store(db, Path(tmp) / "eval_pack.zip", builder)
+        offline = run_offline(store, questions)
         report: dict[str, Any] = {"offline": offline, "offline_summary": summarize([{**r, "ok": r["ok"]} for r in offline])}
         print("offline:", json.dumps(report["offline_summary"]))
         for r in offline:
@@ -284,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
             llm, service = build_runtime(db)
             live: list[dict[str, Any]] = []
             try:
-                for case in QUESTIONS:
+                for case in questions:
                     if case.get("needs_web"):
                         live.append({"id": case["id"], "kind": case["kind"], "ok": False, "skipped": "needs web"})
                         continue
@@ -301,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not r["ok"]:
                     print("  MISS", r["id"], r["tools"], r["reply"][:160])
 
-    out = Path(args.out) if args.out else ROOT / "artifacts" / "evals" / f"doc_qa_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    out = Path(args.out) if args.out else ROOT / "artifacts" / "evals" / f"doc_qa_{args.suite}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2, default=str))
     print("wrote", out)
