@@ -30,7 +30,7 @@ from pydantic import BaseModel
 
 from me3 import __version__
 from me3.config import ROOT, load_config, load_secrets
-from me3.documents.ingest import IngestJobs
+from me3.documents.ingest import IngestJobs, IngestRejected, clean_upload_path
 from me3.session.controller import SessionController
 from me3.speech.device import device_snapshot
 
@@ -405,6 +405,63 @@ def create_app(controller: SessionController | None = None) -> FastAPI:
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.post("/api/documents/files", status_code=202)
+    async def post_documents_files(
+        files: list[UploadFile] = File(...),
+        paths: str = Form(default=""),
+        name: str = Form(default=""),
+        _: None = Depends(auth),
+    ):
+        """Upload loose files or a whole folder. They are packed into a zip (stored, not
+        compressed) and indexed like any other set. ``paths`` is a JSON list of relative
+        paths in the same order as ``files`` (a picked folder keeps its structure)."""
+        import json as _json
+        import zipfile
+
+        if documents_jobs.busy():
+            raise HTTPException(status_code=409, detail="another document set is still indexing")
+        try:
+            rel = _json.loads(paths) if paths else []
+        except ValueError:
+            raise HTTPException(status_code=400, detail="paths must be a JSON list") from None
+        if not isinstance(rel, list) or (rel and len(rel) != len(files)):
+            raise HTTPException(status_code=400, detail="paths must match the files")
+        max_bytes = cfg.documents.max_upload_mb * 1024 * 1024
+        uploads = ROOT / "workspaces" / "documents" / "uploads"
+        uploads.mkdir(parents=True, exist_ok=True)
+        dest = uploads / f"{uuid4().hex}.zip"
+        written = 0
+        seen: set[str] = set()
+        try:
+            with zipfile.ZipFile(dest, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+                for i, up in enumerate(files):
+                    try:
+                        member = clean_upload_path(str(rel[i]) if rel else (up.filename or ""))
+                    except IngestRejected as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    base, n = member, 1
+                    while member in seen:  # same name twice: keep both
+                        stem, dot, ext = base.rpartition(".")
+                        member = f"{stem} ({n}).{ext}" if dot else f"{base} ({n})"
+                        n += 1
+                    seen.add(member)
+                    with zf.open(member, "w", force_zip64=True) as out:
+                        while chunk := await up.read(1 << 20):
+                            written += len(chunk)
+                            if written > max_bytes:
+                                raise HTTPException(status_code=413, detail=f"upload exceeds {cfg.documents.max_upload_mb} MB")
+                            out.write(chunk)
+        except HTTPException:
+            dest.unlink(missing_ok=True)
+            raise
+        label = (name or (files[0].filename or "documents").split("/")[0]).strip()[:80] or "documents"
+        if len(files) > 1 and not name:
+            label = f"{len(files)} files"
+        try:
+            return documents_jobs.submit(dest, label)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/api/documents/import", status_code=202)
     def post_documents_import(body: DocumentImportBody, _: None = Depends(auth)):
         """Index a zip already on this machine. Only files inside the configured import
@@ -420,7 +477,11 @@ def create_app(controller: SessionController | None = None) -> FastAPI:
 
     @app.get("/api/documents")
     def get_documents(_: None = Depends(auth)):
-        return {"active": ctrl.tasks.documents.active_set(), "job": documents_jobs.status()}
+        return {
+            "active": ctrl.tasks.documents.active_set(),
+            "summary": ctrl.tasks.documents.active_summary(),
+            "job": documents_jobs.status(),
+        }
 
     @app.get("/api/documents/status")
     def get_documents_status(_: None = Depends(auth)):

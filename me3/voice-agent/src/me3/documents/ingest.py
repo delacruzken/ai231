@@ -63,6 +63,16 @@ def _check_member_path(name: str) -> None:
         raise IngestRejected(f"unsafe path in archive: {name!r}")
 
 
+def clean_upload_path(name: str) -> str:
+    """Normalize a browser-supplied relative path for packing into a zip. Rejects anything
+    that could escape the archive; the zip is validated again at ingest."""
+    cleaned = (name or "").replace("\\", "/").strip().lstrip("/")
+    parts = [p for p in PurePosixPath(cleaned).parts if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts) or re.match(r"^[A-Za-z]:", parts[0]):
+        raise IngestRejected(f"unsafe file path: {name!r}")
+    return "/".join(parts)
+
+
 def plan_members(zf: zipfile.ZipFile, cfg: DocumentsConfig) -> tuple[list[_Member], list[dict[str, str]]]:
     """Validate every member. Returns (members to read, skipped with reasons)."""
     infos = [i for i in zf.infolist() if not i.is_dir()]

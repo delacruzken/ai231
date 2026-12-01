@@ -769,6 +769,221 @@ function renderJobsPanel(): string {
   </div>`;
 }
 
+// ---- Documents (MEX4): upload a zip, loose files, or a folder; the server indexes it ----
+
+type DocSummary = {
+  name: string;
+  status: string;
+  file_count: number;
+  expected_files: number;
+  chunk_count: number;
+  formats: Record<string, number>;
+  skipped: number;
+} | null;
+type DocJob = {
+  state: string;
+  name?: string;
+  done: number;
+  total: number;
+  files_indexed?: number;
+  chunks?: number;
+  error?: string | null;
+} | null;
+type PickedFile = { file: File; path: string };
+
+let docSummary: DocSummary = null;
+let docJob: DocJob = null;
+let docUpload = { busy: false, pct: 0, label: "", error: "" };
+
+function docJobActive(): boolean {
+  return !!docJob && (docJob.state === "queued" || docJob.state === "indexing");
+}
+
+async function refreshDocuments() {
+  if (!getToken()) return;
+  try {
+    const res = await fetch("/api/documents", { headers: authHeaders() });
+    if (!res.ok) return;
+    const data = await res.json();
+    docSummary = data.summary || null;
+    docJob = data.job || null;
+    render();
+  } catch {
+    /* ignore */
+  }
+}
+
+function formatMb(bytes: number): string {
+  return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(bytes >= 1e8 ? 0 : 1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+/** A single .zip goes up as a raw streamed body; anything else is packed into a zip by the server. */
+function uploadDocuments(picked: PickedFile[]) {
+  if (!picked.length || docUpload.busy || docJobActive()) return;
+  const single = picked.length === 1 && /\.zip$/i.test(picked[0].file.name);
+  const total = picked.reduce((n, p) => n + p.file.size, 0);
+  const xhr = new XMLHttpRequest();
+  let body: XMLHttpRequestBodyInit;
+  if (single) {
+    xhr.open("PUT", `/api/documents/raw?name=${encodeURIComponent(picked[0].file.name.replace(/\.zip$/i, ""))}`);
+    xhr.setRequestHeader("Content-Type", "application/zip");
+    body = picked[0].file;
+  } else {
+    xhr.open("POST", "/api/documents/files");
+    const form = new FormData();
+    for (const p of picked) form.append("files", p.file, p.file.name);
+    form.append("paths", JSON.stringify(picked.map((p) => p.path)));
+    body = form;
+  }
+  xhr.setRequestHeader("Authorization", `Bearer ${getToken()}`);
+  docUpload = {
+    busy: true,
+    pct: 0,
+    label: single ? `${picked[0].file.name} (${formatMb(total)})` : `${picked.length} files (${formatMb(total)})`,
+    error: "",
+  };
+  render();
+  xhr.upload.onprogress = (ev) => {
+    if (!ev.lengthComputable) return;
+    const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+    if (pct !== docUpload.pct) {
+      docUpload.pct = pct;
+      render();
+    }
+  };
+  const done = (error: string) => {
+    docUpload = { ...docUpload, busy: false, error };
+    render();
+    window.setTimeout(() => void refreshDocuments(), 400);
+  };
+  xhr.onerror = () => done("Upload failed (network error)");
+  xhr.onload = () => {
+    if (xhr.status === 202) {
+      try {
+        docJob = JSON.parse(xhr.responseText);
+      } catch {
+        /* status poll will fill it in */
+      }
+      done("");
+      return;
+    }
+    let detail = `Upload failed (${xhr.status})`;
+    try {
+      const d = JSON.parse(xhr.responseText)?.detail;
+      if (typeof d === "string") detail = d;
+    } catch {
+      /* keep generic message */
+    }
+    done(detail);
+  };
+  xhr.send(body);
+}
+
+async function filesFromDrop(dt: DataTransfer): Promise<PickedFile[]> {
+  const out: PickedFile[] = [];
+  const walk = async (entry: any, prefix: string): Promise<void> => {
+    if (entry.isFile) {
+      const file: File = await new Promise((res, rej) => entry.file(res, rej));
+      out.push({ file, path: prefix + file.name });
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch: any[] = await new Promise((res, rej) => reader.readEntries(res, rej));
+        if (!batch.length) break;
+        for (const e of batch) await walk(e, `${prefix}${entry.name}/`);
+      }
+    }
+  };
+  // Entries must be taken synchronously, before the first await.
+  const entries = Array.from(dt.items || [])
+    .map((i) => (i as any).webkitGetAsEntry?.())
+    .filter(Boolean);
+  if (entries.length) {
+    for (const e of entries) await walk(e, "");
+  } else {
+    for (const f of Array.from(dt.files)) out.push({ file: f, path: f.name });
+  }
+  return out;
+}
+
+function progressBar(pct: number): string {
+  return `<div class="doc-bar"><div class="doc-bar-fill" style="width:${Math.max(0, Math.min(100, pct))}%"></div></div>`;
+}
+
+function renderDocumentsPanel(): string {
+  const indexing = docJobActive();
+  const locked = docUpload.busy || indexing;
+  const parts: string[] = [];
+  if (docUpload.busy) {
+    parts.push(`<div class="doc-line">Uploading ${escapeHtml(docUpload.label)} · ${docUpload.pct}%</div>${progressBar(docUpload.pct)}`);
+  } else if (indexing && docJob) {
+    const pct = docJob.total ? Math.round((docJob.done / docJob.total) * 100) : 0;
+    parts.push(
+      `<div class="doc-line">Indexing ${docJob.done} / ${docJob.total} files · ${docJob.chunks ?? 0} sections</div>${progressBar(pct)}` +
+        `<div class="doc-hint">You can already ask questions; answers cover what is indexed so far.</div>`
+    );
+  }
+  const err = docUpload.error || (docJob?.state === "failed" ? docJob.error || "Indexing failed" : "");
+  if (err) parts.push(`<div class="doc-error">${escapeHtml(err)}</div>`);
+  if (docSummary && !indexing) {
+    const kinds = Object.entries(docSummary.formats || {})
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([k, n]) => `${k} ${n}`)
+      .join(", ");
+    parts.push(
+      `<div class="doc-line">${docSummary.name === `${docSummary.file_count} files` ? "" : `<strong>${escapeHtml(docSummary.name)}</strong> · `}${docSummary.file_count} files · ${docSummary.chunk_count} sections</div>` +
+        (kinds ? `<div class="doc-hint">${escapeHtml(kinds)}${docSummary.skipped ? ` · ${docSummary.skipped} skipped` : ""}</div>` : "")
+    );
+  } else if (!docSummary && !indexing && !docUpload.busy) {
+    parts.push(`<div class="empty">No documents loaded</div>`);
+  }
+  return `
+    <div class="side-panel docs-panel" id="docs-drop">
+      <h2>Documents</h2>
+      ${parts.join("")}
+      <div class="doc-actions">
+        <button type="button" id="doc-pick" ${locked ? "disabled" : ""}>Upload zip or files</button>
+        <button type="button" id="doc-pick-folder" ${locked ? "disabled" : ""}>Upload folder</button>
+        <button type="button" id="doc-clear" ${locked || !docSummary ? "disabled" : ""}>Clear</button>
+      </div>
+      <div class="doc-hint">or drop a zip, files, or a folder here</div>
+      <input type="file" id="doc-input" multiple hidden />
+      <input type="file" id="doc-folder" multiple hidden webkitdirectory />
+    </div>`;
+}
+
+function bindDocumentHandlers() {
+  const fromInput = (el: HTMLInputElement): PickedFile[] =>
+    Array.from(el.files || []).map((f) => ({ file: f, path: (f as any).webkitRelativePath || f.name }));
+  const input = document.querySelector("#doc-input") as HTMLInputElement | null;
+  const folder = document.querySelector("#doc-folder") as HTMLInputElement | null;
+  document.querySelector("#doc-pick")?.addEventListener("click", () => input?.click());
+  document.querySelector("#doc-pick-folder")?.addEventListener("click", () => folder?.click());
+  input?.addEventListener("change", () => uploadDocuments(fromInput(input)));
+  folder?.addEventListener("change", () => uploadDocuments(fromInput(folder)));
+  document.querySelector("#doc-clear")?.addEventListener("click", async () => {
+    if (!window.confirm("Remove the loaded documents?")) return;
+    const res = await fetch("/api/documents", { method: "DELETE", headers: authHeaders() });
+    if (!res.ok) docUpload.error = await readApiError(res);
+    else docUpload.error = "";
+    docJob = null;
+    await refreshDocuments();
+  });
+  const drop = document.querySelector("#docs-drop");
+  drop?.addEventListener("dragover", (ev) => {
+    ev.preventDefault();
+    drop.classList.add("drag");
+  });
+  drop?.addEventListener("dragleave", () => drop.classList.remove("drag"));
+  drop?.addEventListener("drop", (ev) => {
+    ev.preventDefault();
+    drop.classList.remove("drag");
+    const dt = (ev as DragEvent).dataTransfer;
+    if (dt) void filesFromDrop(dt).then(uploadDocuments);
+  });
+}
+
 function render() {
   const focus = snapFocus();
   const badges = Object.entries(session.readiness || {})
@@ -904,6 +1119,7 @@ function render() {
           <h2>Notes</h2>
           ${noteLines}
         </div>
+        ${renderDocumentsPanel()}
         ${renderJobsPanel()}
       </aside>
 
@@ -934,6 +1150,7 @@ function render() {
   `;
 
   bindUiHandlers();
+  bindDocumentHandlers();
   restoreFocus(focus);
   scrollTranscriptToLatest();
 }
@@ -1136,6 +1353,14 @@ function applySession(payload: Partial<SessionPayload> & { type?: string }) {
 }
 
 function onMessage(data: any) {
+  if (data.type === "documents") {
+    // Before the session branch: these events also carry a `state` field.
+    const { type: _t, ...job } = data;
+    docJob = job as DocJob;
+    if (data.state === "ready" || data.state === "failed") void refreshDocuments();
+    else render();
+    return;
+  }
   if (data.type === "session" || data.state) {
     applySession(data);
     void refreshTasks();
@@ -1227,6 +1452,7 @@ function connect() {
     connected = true;
     render();
     void refreshTasks();
+    void refreshDocuments();
   };
   ws.onclose = () => {
     connecting = false;
