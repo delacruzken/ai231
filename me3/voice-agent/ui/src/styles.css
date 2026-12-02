@@ -895,3 +895,67 @@ details.diagnostics pre {
     text-align: left;
   }
 }
+
+
+/* Documents panel (MEX4) */
+.docs-panel.drag {
+  outline: 2px dashed var(--accent);
+  outline-offset: 4px;
+  border-radius: 0.5rem;
+}
+
+.doc-line {
+  font-size: 0.85rem;
+  margin: 0.2rem 0;
+  overflow-wrap: anywhere;
+}
+
+.doc-hint {
+  font-size: 0.75rem;
+  color: var(--muted);
+  margin: 0.2rem 0;
+}
+
+.doc-error {
+  font-size: 0.8rem;
+  color: var(--warn);
+  margin: 0.3rem 0;
+  overflow-wrap: anywhere;
+}
+
+.doc-bar {
+  height: 6px;
+  background: #223047;
+  border-radius: 3px;
+  overflow: hidden;
+  margin: 0.3rem 0;
+}
+
+.doc-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}
+
+.doc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0.5rem 0 0.3rem;
+}
+
+.doc-actions button {
+  background: var(--bg1);
+  color: var(--ink);
+  border: 1px solid #2c3a4f;
+  border-radius: 0.5rem;
+  padding: 0.4rem 0.7rem;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.8rem;
+}
+
+.doc-actions button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

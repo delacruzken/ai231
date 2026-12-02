@@ -23,7 +23,12 @@ WEB_TOOLS = (
     "web.crawl",
 )
 
-TOOLS = TIMER_NOTE_TOOLS + WEB_TOOLS
+DOC_TOOLS = (
+    "doc.search",
+    "doc.read",
+)
+
+TOOLS = TIMER_NOTE_TOOLS + WEB_TOOLS + DOC_TOOLS
 
 _service: TaskService | None = None
 
@@ -37,6 +42,7 @@ def get_service() -> TaskService:
         _service = TaskService(
             timezone_name=cfg.session.timezone,
             force_mock_retrieval=force_mock,
+            documents_cfg=cfg.documents,
         )
     return _service
 

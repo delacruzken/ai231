@@ -111,6 +111,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
+                "alternate_queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 2,
+                    "description": (
+                        "Optional, up to 2. Use when the transcript may be misheard: the most "
+                        "likely correctly spelled name or phrasing, searched in the same call "
+                        "and merged with the primary results. Leave empty when the query is clear."
+                    ),
+                },
                 "max_results": {"type": "integer"},
                 "topic": {
                     "type": "string",
@@ -148,6 +158,53 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "instructions": {"type": "string"},
             },
             "required": ["url"],
+        },
+    },
+    {
+        "name": "doc_search",
+        "description": (
+            "Search the reference documents the owner loaded (any industry or subject). Returns "
+            "matching passages with a file and location (page, slide, sheet rows, lines) used only "
+            "for doc_read; never say them aloud. Call it first for any question that is not about "
+            "timers, notes, jobs, publishing, or the clock. Put the owner's key words in query, "
+            "exactly as spoken for names, codes, and numbers. The owner often words things "
+            "differently from the documents, so also pass alternate_queries: up to 3 other "
+            "phrasings using synonyms, formal or technical terms, abbreviations, and likely "
+            "related words. When the owner describes something loosely, name the specific "
+            "technical, legal, medical, or trade term for it in the alternates (what a "
+            "document about that subject would actually call it). If the passages returned are "
+            "not about the question, search again with different, more specific terms once, "
+            "then use web_search."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "alternate_queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Up to 3 alternative phrasings (synonyms, formal terms)",
+                },
+                "limit": {"type": "integer", "description": "Optional, 1 to 10"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "doc_read",
+        "description": (
+            "Read one loaded document by file name, optionally one section. Use after doc_search "
+            "when a passage is cut off, or when a figure needs its whole table or sheet to be "
+            "read correctly. Pass location as a section label from a search hit or from the "
+            "not-found list, such as 'page 3', 'slide 2', or 'sheet Sales'."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "File name or path inside the set"},
+                "location": {"type": "string", "description": "Optional section label"},
+            },
+            "required": ["file"],
         },
     },
     {
@@ -314,6 +371,8 @@ _NAME_TO_MCP = {
     "web_search": "web.search",
     "web_fetch": "web.fetch",
     "web_crawl": "web.crawl",
+    "doc_search": "doc.search",
+    "doc_read": "doc.read",
     "jobs_submit": "jobs.submit",
     "jobs_status": "jobs.status",
     "jobs_update": "jobs.update",

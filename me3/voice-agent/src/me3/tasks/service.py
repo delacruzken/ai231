@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from me3.config import DocumentsConfig
+from me3.documents.store import DocumentStore
 from me3.mcp.common import ErrorKind, RequestMeta, ToolError, ToolResult
 from me3.retrieval.service import RetrievalService, make_retrieval
 from me3.tasks.store import TaskStore
@@ -60,8 +62,11 @@ class TaskService:
         timezone_name: str = "Asia/Manila",
         retrieval: RetrievalService | None = None,
         force_mock_retrieval: bool = False,
+        documents_cfg: DocumentsConfig | None = None,
     ):
         self.store = TaskStore(db_path)
+        self.documents = DocumentStore(db_path)
+        self.documents_cfg = documents_cfg or DocumentsConfig()
         self.timezone_name = timezone_name
         if retrieval is not None:
             self.retrieval = retrieval
@@ -72,6 +77,7 @@ class TaskService:
 
     def close(self) -> None:
         self.store.close()
+        self.documents.close()
 
     def reset_for_session(self) -> dict[str, int]:
         """Clear timers/notes/notifications for a fresh session."""
@@ -180,12 +186,46 @@ class TaskService:
                 raise ValueError(f"note not found: {note_id}")
             return {"note": deleted}
         if tool == "web.search":
-            return self.retrieval.search(
-                kwargs.get("query") or kwargs.get("q") or "",
+            alts = kwargs.get("alternate_queries") or []
+            if isinstance(alts, str):
+                alts = [alts]
+            queries = [kwargs.get("query") or kwargs.get("q") or "", *[str(a) for a in alts][:2]]
+            return self.retrieval.search_many(
+                queries,
                 max_results=int(kwargs.get("max_results") or 5),
                 search_depth=str(kwargs.get("search_depth") or "basic"),
                 topic=kwargs.get("topic"),
             )
+        if tool == "doc.search":
+            active = self.documents.active_summary()
+            if not active:
+                return {"loaded": False, "hits": [], "note": "no document set is loaded"}
+            limit = int(kwargs.get("limit") or self.documents_cfg.search_results)
+            alts = kwargs.get("alternate_queries") or []
+            if isinstance(alts, str):
+                alts = [alts]
+            queries = [kwargs.get("query") or "", *[str(a) for a in alts if str(a).strip()][:3]]
+            limit = max(1, min(limit, 10))
+            if len(queries) > 1:
+                hits = self.documents.search_multi(queries, limit=limit)
+            else:
+                hits = self.documents.search(queries[0], limit=limit)
+            return {
+                "loaded": True,
+                "document_set": active["name"],
+                "indexing": active.get("status") == "indexing",
+                "source_kind": "document",
+                "hits": hits,
+                "note": "" if hits else "no passage matched; retry with alternate_queries (synonyms, formal terms, related phrasings), then try the web",
+            }
+        if tool == "doc.read":
+            file = (kwargs.get("file") or kwargs.get("path") or "").strip()
+            if not file:
+                raise ValueError("file is required")
+            if not self.documents.active_summary():
+                return {"loaded": False, "found": False, "reason": "no document set is loaded"}
+            result = self.documents.read(file, location=kwargs.get("location") or "", max_chars=4000)
+            return {"loaded": True, "source_kind": "document", **result}
         if tool == "web.fetch":
             return self.retrieval.fetch(
                 url=kwargs.get("url"),

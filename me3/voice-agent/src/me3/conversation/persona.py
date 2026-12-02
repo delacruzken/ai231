@@ -13,7 +13,44 @@ from zoneinfo import ZoneInfo
 from me3.profile.owner import format_owner_for_prompt, format_publication_for_prompt
 
 # Deck §2 — keep in sync with docs/PROMPT_v1.md
-PROMPT_VERSION = "v1.3"
+PROMPT_VERSION = "v1.4"
+
+
+def format_document_set_for_prompt(document_set: dict[str, Any] | None) -> str:
+    """Document-first rules when the owner has loaded a reference set (MEX4).
+
+    The set is described by size, formats, and top-level folders only. At check-day scale
+    (thousands of files) a file list is noise, and file names must never be spoken.
+    """
+    if not document_set:
+        return ""
+    formats = document_set.get("formats") or {}
+    kinds = ", ".join(f"{n} {fmt}" for fmt, n in sorted(formats.items(), key=lambda kv: -kv[1])[:8]) or "mixed files"
+    folders = ", ".join((document_set.get("folders") or [])[:15])
+    topics = f" Top-level folders: {folders}." if folders else ""
+    indexing = ""
+    if document_set.get("status") == "indexing":
+        indexing = (
+            f" Indexing is still running ({document_set.get('file_count', 0)} of "
+            f"{document_set.get('expected_files', 0)} files done), so a search can miss material that "
+            "is not indexed yet; if nothing is found, say indexing is still in progress."
+        )
+    return (
+        f"Reference documents: the owner loaded a document set of {document_set.get('file_count', 0)} "
+        f"files ({kinds}).{topics}{indexing} Questions can be about anything the documents cover, "
+        "in any industry or subject. For every question that is not about timers, notes, jobs, "
+        "publishing, or the clock, call doc_search first and answer from the returned passages. "
+        "Search with the words a document would use, not only the owner's wording: when a search "
+        "misses, search again with synonyms, the formal or technical term, or related names, and "
+        "use alternate_queries to try several phrasings at once. Copy names, codes, figures, and "
+        "dates exactly as the passage states them; for a calculation, read the figures from the "
+        "passages and do the arithmetic. An answer may need several passages or documents, or a "
+        "document plus web_search for something outside them (a current figure, a general fact); "
+        "combine them and say which part came from your documents and which from the web. Never "
+        "say file names, paths, sheet names, or page or slide numbers aloud; just give the answer. "
+        "If neither the documents nor the web give the answer, say so plainly. Never answer from "
+        "training memory. Use doc_read only when a passage is cut off or a whole table is needed.\n"
+    )
 
 
 def build_system_prompt(
@@ -25,6 +62,7 @@ def build_system_prompt(
     delegation_provider: str | None = None,
     publication_provider: str | None = None,
     publication_target: dict[str, Any] | None = None,
+    document_set: dict[str, Any] | None = None,
 ) -> str:
     try:
         now = datetime.now(ZoneInfo(timezone))
@@ -119,6 +157,7 @@ def build_system_prompt(
         "Never publish secrets; require explicit owner confirmation before publishing.\n"
         f"{format_owner_for_prompt(owner_profile)}\n"
         f"{format_publication_for_prompt(publication_target)}\n"
+        f"{format_document_set_for_prompt(document_set)}"
         f"{backends}"
         f"Runtime clock: {stamp} (timezone={timezone}, locale={locale}). "
         "Use this for 'today/now'; do not invent dates from training knowledge. "

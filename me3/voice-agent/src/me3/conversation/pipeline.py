@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from me3.config import AppConfig, load_config, load_secrets
 from me3.conversation.acks import AckConfig, AckManager
-from me3.conversation.llm import make_llm
+from me3.conversation.llm import DocumentRouting, make_llm
 from me3.conversation.memory import ConversationMemory
 from me3.conversation.overlap import OverlapClassifier, OverlapConfig
 from me3.conversation.persona import build_system_prompt
@@ -49,7 +49,11 @@ class ConversationOrchestrator:
         self.cancel_speech = cancel_speech or (lambda: None)
         self.set_state = set_state or (lambda s: None)
         self.benchmark = benchmark
-        self.tasks = task_service or TaskService(timezone_name=self.cfg.session.timezone)
+        self.tasks = task_service or TaskService(
+            timezone_name=self.cfg.session.timezone,
+            documents_cfg=self.cfg.documents,
+        )
+        self.document_set: dict[str, Any] | None = None
         self.delegation = delegation
         self.publication = publication
         self.owner_store = owner_store or OwnerProfileStore()
@@ -105,6 +109,8 @@ class ConversationOrchestrator:
             "site_root": (secrets.github_site_root or "docs").strip(),
             "pages_url": pages,
         }
+        docs = getattr(self.tasks, "documents", None)
+        self.document_set = docs.active_summary() if docs is not None else None
         self.system_prompt = build_system_prompt(
             timezone=self.cfg.session.timezone,
             locale=self.cfg.session.locale,
@@ -113,7 +119,28 @@ class ConversationOrchestrator:
             delegation_provider=getattr(self.delegation, "provider", None) if self.delegation else None,
             publication_provider=getattr(self.publication, "provider", None) if self.publication else None,
             publication_target=publication_target,
+            document_set=self.document_set,
         )
+
+    @staticmethod
+    def _doc_key(summary: dict[str, Any] | None) -> tuple | None:
+        if not summary:
+            return None
+        files, expected = int(summary.get("file_count") or 0), int(summary.get("expected_files") or 0)
+        if summary.get("status") == "indexing":
+            return (summary.get("name"), "indexing", files * 10 // max(expected, files, 1))
+        return (summary.get("name"), summary.get("status"), files)
+
+    def _document_routing(self, text: str) -> DocumentRouting:
+        """Whether a document set is loaded for this turn. The model decides what to search;
+        an index probe per turn would cost latency on a set of a million sections."""
+        docs = getattr(self.tasks, "documents", None)
+        current = docs.active_summary() if docs is not None else None
+        if self._doc_key(current) != self._doc_key(self.document_set):
+            self.refresh_system_prompt()  # a set finished loading, or indexing moved on
+        if not self.document_set:
+            return DocumentRouting(loaded=False, matches=False)
+        return DocumentRouting(loaded=True, matches=False, set_name=self.document_set.get("name"))
 
     def reset_listening(self) -> None:
         self.turn_taker.reset()
@@ -338,6 +365,8 @@ class ConversationOrchestrator:
             self.on_event({"type": "tool_result", "name": name, "result": out, "turn_id": turn_id})
             return out
 
+        document_routing = self._document_routing(text)
+
         def worker():
             from me3.benchmark.marks import mark
 
@@ -368,6 +397,7 @@ class ConversationOrchestrator:
                     turn_id=turn_id,
                     tools_enabled=True,
                     tool_executor=tool_executor,
+                    document_routing=document_routing,
                 ):
                     with self._lock:
                         if self.active_turn_id != turn_id:

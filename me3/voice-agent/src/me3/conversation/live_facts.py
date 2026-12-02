@@ -43,6 +43,25 @@ _INFO_ASK = re.compile(
 )
 
 
+# Explicitly time-sensitive wording. Used when a loaded document set already covers the
+# question: only then is a web search still forced after the document search.
+_TIME_SENSITIVE = re.compile(
+    r"\b(?:today|todays|today's|current|currently|latest|now|right\s+now|this\s+week|"
+    r"this\s+month|as\s+of|live|news|weather|stock\s+price|exchange\s+rate)\b",
+    re.IGNORECASE,
+)
+
+
+def is_time_sensitive(text: str) -> bool:
+    return bool(_TIME_SENSITIVE.search(text or ""))
+
+
+def is_session_local(text: str) -> bool:
+    """True for turns about session tools, the clock, chitchat, or actions (not facts)."""
+    t = (text or "").strip()
+    return bool(t) and bool(_SESSION_LOCAL.search(t))
+
+
 def needs_live_web_evidence(text: str) -> bool:
     """True when this turn must call web_search before stating world facts."""
     t = (text or "").strip()

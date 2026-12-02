@@ -135,6 +135,28 @@ class PendingConfig(BaseModel):
     opencode_server: bool = True
 
 
+class DocumentsConfig(BaseModel):
+    """MEX4 document set limits. Zip ingest is untrusted input: every cap is enforced."""
+
+    # Sized for a check-day zip of about 1 GB of mixed documents.
+    max_upload_mb: int = 3072
+    max_members: int = 50000
+    max_member_mb: int = 200
+    max_uncompressed_mb: int = 8192
+    max_compression_ratio: int = 200
+    max_chunks: int = 1_500_000
+    chunk_chars: int = 900
+    search_results: int = 5
+    # Parallel extraction: worker processes (0 = cpu count - 1, at least 1). Sets with fewer
+    # members than parallel_min_members are extracted inline (process start costs ~1 s).
+    workers: int = 0
+    parallel_min_members: int = 40
+    max_file_seconds: float = 90.0
+    max_file_chars: int = 40_000_000
+    # Zips placed here can be loaded with POST /api/documents/import (no upload needed).
+    import_dir: str = "workspaces/documents/incoming"
+
+
 class AppConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)
@@ -144,6 +166,7 @@ class AppConfig(BaseModel):
     ui: UiConfig = Field(default_factory=UiConfig)
     mcp: McpConfig = Field(default_factory=McpConfig)
     pending: PendingConfig = Field(default_factory=PendingConfig)
+    documents: DocumentsConfig = Field(default_factory=DocumentsConfig)
 
 
 class EnvSecrets(BaseSettings):
