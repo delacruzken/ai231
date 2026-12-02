@@ -1344,7 +1344,14 @@ function applySession(payload: Partial<SessionPayload> & { type?: string }) {
     enabled: !!payload.enabled,
     readiness: payload.readiness || session.readiness,
     degraded: !!payload.degraded,
-    transcript: coalesceTranscript(payload.transcript || session.transcript),
+    // Prefer the server list when it has rows. An empty [] must not wipe live
+    // partials that arrived as transcript events ahead of the session snapshot.
+    transcript: coalesceTranscript(
+      Array.isArray(payload.transcript) &&
+        (payload.transcript.length > 0 || !(session.transcript || []).length)
+        ? payload.transcript
+        : session.transcript || []
+    ),
     last_error: payload.last_error,
     utterance_generation: payload.utterance_generation,
     mic_muted: !!payload.mic_muted,
@@ -1364,11 +1371,15 @@ function onMessage(data: any) {
   if (data.type === "session" || data.state) {
     applySession(data);
     void refreshTasks();
-  } else if (data.type === "transcript") {
+  } else if (
+    data.type === "transcript" ||
+    // Older servers sent ASR as type partial/final (overwrote "transcript").
+    ((data.type === "partial" || data.type === "final") && (data.role || "user") === "user")
+  ) {
     if ((data.role || "") === "assistant" && (data.text || "").trim()) {
       awaitingReply = false;
     }
-    upsertTranscriptRow(data);
+    upsertTranscriptRow({ ...data, type: data.type === "partial" ? "partial" : data.type === "final" ? "final" : data.type });
     render();
   } else if (data.type === "turn_done" || data.type === "turn_cancelled" || data.type === "error") {
     awaitingReply = false;

@@ -669,8 +669,10 @@ class SessionController:
             if not self.enabled:
                 return
             state = self.state
+        # Keep event type as "transcript" so the UI and _upsert_transcript see it.
+        # Partial vs final is carried only in the flags (do not overwrite type).
         row = {
-            "type": evt.type,
+            "type": "transcript",
             "text": evt.text,
             "segment_id": evt.segment_id,
             "role": "user",
@@ -678,7 +680,7 @@ class SessionController:
             "partial": evt.type == "partial",
             "final": evt.type != "partial",
         }
-        self._emit({"type": "transcript", **row})
+        self._emit(row)
         text = (evt.text or "").strip()
         if evt.type == "partial":
             mark("asr_partial", text=text)
