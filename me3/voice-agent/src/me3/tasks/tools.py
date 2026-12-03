@@ -244,7 +244,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": (
                         "True when the owner asked to create a separate GitHub repository "
-                        "(e.g. 'create a GitHub repository named Agriculture Learning Weekly'). "
+                        "(e.g. 'create a GitHub repository named Project Brief Weekly'). "
                         "On completion the session creates that repo and pushes README.md."
                     ),
                 },
@@ -252,7 +252,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": (
                         "Display or slug name for the new repository when create_repo_when_done "
-                        "is true (e.g. 'Agriculture Learning Weekly')."
+                        "is true (e.g. 'Project Brief Weekly')."
                     ),
                 },
             },
@@ -381,7 +381,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Repository name or title (e.g. Agriculture Learning Weekly)",
+                    "description": "Repository name or title (e.g. Project Brief Weekly)",
                 },
                 "readme": {
                     "type": "string",
