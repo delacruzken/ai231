@@ -14,7 +14,7 @@ import json
 import sys
 from pathlib import Path
 
-from me3.config import DocumentsConfig, load_config
+from me3.config import DocumentsConfig, load_config, load_secrets
 from me3.documents.ingest import IngestRejected, ingest_zip
 from me3.documents.store import DocumentStore
 
@@ -28,9 +28,16 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        cfg = load_config().documents
+        app_cfg = load_config()
+        cfg = app_cfg.documents
+        model = app_cfg.models.llm
     except Exception:  # noqa: BLE001 - no settings file: use defaults
         cfg = DocumentsConfig()
+        model = "claude-haiku-4-5"
+    try:
+        api_key = load_secrets().anthropic_api_key
+    except Exception:  # noqa: BLE001
+        api_key = ""
     if args.workers is not None:
         cfg = cfg.model_copy(update={"workers": args.workers})
     store = DocumentStore(args.db)
@@ -43,7 +50,16 @@ def main(argv: list[str] | None = None) -> int:
         last[0] = p["done"]
 
     try:
-        summary = ingest_zip(store, args.zip, name=args.name or args.zip.stem, cfg=cfg, progress=progress, activate_early=True)
+        summary = ingest_zip(
+            store,
+            args.zip,
+            name=args.name or args.zip.stem,
+            cfg=cfg,
+            progress=progress,
+            activate_early=True,
+            anthropic_api_key=api_key,
+            anthropic_model=model,
+        )
     except IngestRejected as exc:
         sys.stderr.write(f"\nrejected: {exc}\n")
         return 2

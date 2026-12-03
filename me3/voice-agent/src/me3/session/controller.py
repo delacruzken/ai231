@@ -136,6 +136,13 @@ class SessionController:
         self._barge_asr_live = False
         # Skip echo-gate ASR wipe after a confirmed barge (keeps interrupt transcript).
         self._barge_keep_asr = False
+        # When soft-pause began (monotonic); used as a watchdog so we cannot hang forever.
+        self._barge_soft_pause_mono: float | None = None
+        # Hard barge cancelled TTS/LLM but interrupt transcript still incomplete —
+        # keep capturing until silence endpoint commits the full thought.
+        self._barge_await_commit = False
+        # After abandoned soft-pause, block re-entry briefly (laptop echo thrash).
+        self._barge_cooldown_until: float = 0.0
         self._echo_rms_ema: float = 0.0
         self._echo_rms_ready: bool = False
         # Job/timer lines spoken when idle — never preempt an in-flight reply's TTS.
@@ -435,19 +442,44 @@ class SessionController:
                 self._queue_or_speak_announcement(msg)
 
     def _recent_user_asked_publish(self) -> bool:
-        """True if a recent user turn asked to publish (same request as the build)."""
-        keys = ("publish", "github page", "github pages", "pages site", "github repository")
+        """True if a recent user turn asked to publish to GitHub Pages (not create a new repo)."""
+        from me3.publication.repo_name import wants_create_repo
+
+        keys = ("publish", "github page", "github pages", "pages site")
         with self._lock:
             recent = list(self.transcript)[-16:]
         for row in reversed(recent):
             if (row.get("role") or "") != "user":
                 continue
-            text = (row.get("text") or "").lower()
-            if any(k in text for k in keys):
+            text = row.get("text") or ""
+            if wants_create_repo(text):
+                continue
+            lower = text.lower()
+            if any(k in lower for k in keys):
                 return True
         return False
 
+    def _job_wants_create_repo(self, job: dict[str, Any]) -> bool:
+        from me3.publication.repo_name import wants_create_repo
+
+        budget = job.get("budget") if isinstance(job.get("budget"), dict) else {}
+        if budget.get("create_repo_when_done") is True:
+            return True
+        blob = f"{job.get('specification') or ''}\n{job.get('instructions') or ''}"
+        return wants_create_repo(blob)
+
+    def _job_is_mock_stub(self, job: dict[str, Any]) -> bool:
+        harness = str(job.get("harness") or "").lower()
+        outcome = str(job.get("outcome") or "").lower()
+        return (
+            harness == "mock"
+            or "placeholder" in outcome
+            or ("opencode" in outcome and "offline" in outcome)
+        )
+
     def _job_wants_publish(self, job: dict[str, Any]) -> bool:
+        if self._job_wants_create_repo(job):
+            return False
         budget = job.get("budget") if isinstance(job.get("budget"), dict) else {}
         if budget.get("publish_when_done") is True:
             return True
@@ -458,8 +490,21 @@ class SessionController:
 
     def _compose_job_completed_message(self, job: dict[str, Any]) -> str:
         """Short spoken/log line — never dump a truncated job specification."""
+        if self._job_wants_create_repo(job):
+            return self._auto_create_repo_after_job(job)
         if not self._job_wants_publish(job):
+            if self._job_is_mock_stub(job):
+                return (
+                    "Build is done, but it's a placeholder stub—OpenCode is offline. "
+                    "Not publishing to GitHub Pages."
+                )
             return "Your build is done."
+        if self._job_is_mock_stub(job):
+            return (
+                "Build is done, but it's a placeholder stub—OpenCode is offline. "
+                "Not publishing the mock site to GitHub Pages. Restart OpenCode and rebuild, "
+                "or ask me to create a separate GitHub repository with a README instead."
+            )
         if self.publication is None:
             return "Your build is done. Say when you want it published to GitHub Pages."
         try:
@@ -492,6 +537,58 @@ class SessionController:
         if url:
             return f"Your build is done. Pages link: {url}/"
         return "Your build is done and the publish commit succeeded. GitHub Pages may take a minute to update."
+
+    def _auto_create_repo_after_job(self, job: dict[str, Any]) -> str:
+        """Create a new GitHub repo + README from the job workspace (not Pages into ai231)."""
+        from me3.publication.repo_name import extract_repo_name, slugify_repo_name
+
+        if self.publication is None:
+            return (
+                "Build is done with a README ready, but publication is unavailable. "
+                "I could not create the GitHub repository."
+            )
+        budget = job.get("budget") if isinstance(job.get("budget"), dict) else {}
+        spec = str(job.get("specification") or "")
+        name = (
+            str(budget.get("repo_name") or "").strip()
+            or extract_repo_name(spec)
+            or "me3-repo"
+        )
+        try:
+            result = self.publication.create_repository(
+                name=name,
+                readme="",
+                description=f"ME3 job: {slugify_repo_name(name)}",
+                confirm=True,
+                job_id=str(job.get("id") or "") or None,
+            )
+        except Exception as exc:
+            logger.exception("auto create-repo after job failed")
+            detail = str(exc).strip().split("\n", 1)[0][:160]
+            stub = " OpenCode was offline, so the README is from the job brief." if self._job_is_mock_stub(job) else ""
+            return f"Build finished, but creating the GitHub repository failed: {detail}.{stub}"
+        repo = result.get("repository") or {}
+        url = (repo.get("html_url") or "").rstrip("/")
+        readme_url = (repo.get("readme_url") or "").rstrip("/")
+        pages_url = (repo.get("pages_url") or "").rstrip("/")
+        stub = (
+            " OpenCode auth failed or was offline, so this is a brief-based stub site — "
+            "not a full OpenCode build."
+            if self._job_is_mock_stub(job)
+            else ""
+        )
+        bits = [f"Created GitHub repository {repo.get('repo') or name}."]
+        if url:
+            bits.append(f"Repo: {url}.")
+        if readme_url and readme_url != url:
+            bits.append(f"README: {readme_url}.")
+        if pages_url:
+            bits.append(f"Site: {pages_url}/.")
+        elif "index.html" in (repo.get("files") or []):
+            bits.append("Site files are in the repo; GitHub Pages may still be enabling.")
+        if stub:
+            bits.append(stub)
+        return " ".join(bits)
 
     def _session_is_idle(self) -> bool:
         with self._lock:
@@ -871,16 +968,37 @@ class SessionController:
                     tick_state = SessionState.LISTENING.value
                     tt = self.conversation.turn_taker
                     partial = (tt.partial_text or "").strip()
-                    if (
-                        partial
-                        and tt.last_speech_mono is not None
-                        and (self._barge_soft_paused or state in (SessionState.SPEAKING, SessionState.THINKING))
+                    now = time.monotonic()
+                    # Soft-pause with captured text must not hang: ambient VAD used to
+                    # keep resetting the silence clock so commit never fired.
+                    if partial and (
+                        self._barge_soft_paused
+                        or self._barge_asr_live
+                        or state in (SessionState.SPEAKING, SessionState.THINKING)
                     ):
-                        silence_ms = (time.monotonic() - tt.last_speech_mono) * 1000.0
-                        if silence_ms >= tt.threshold_ms():
+                        silence_ms = (
+                            (now - tt.last_speech_mono) * 1000.0
+                            if tt.last_speech_mono is not None
+                            else 0.0
+                        )
+                        soft_age_ms = (
+                            (now - self._barge_soft_pause_mono) * 1000.0
+                            if self._barge_soft_pause_mono is not None
+                            else 0.0
+                        )
+                        ready = silence_ms >= tt.threshold_ms()
+                        # Failsafe only: long soft-pause + real silence (never mid-phrase).
+                        if (
+                            self._barge_soft_paused
+                            and soft_age_ms >= 2500.0
+                            and silence_ms >= 500.0
+                        ):
+                            ready = True
+                        if ready:
                             logger.info(
-                                "barge interrupt ready (%.0fms silence): %s",
+                                "barge interrupt ready (silence=%.0fms soft_age=%.0fms): %s",
                                 silence_ms,
+                                soft_age_ms,
                                 partial[:100],
                             )
                             self._hard_barge_in(max(self._barge_speech_ms, 1.0))
@@ -888,13 +1006,22 @@ class SessionController:
                             state = SessionState.LISTENING
                             tick_state = state.value
                 self.conversation.tick(enabled=True, state=tick_state)
+                if self._barge_await_commit:
+                    held = (self.conversation.turn_taker.partial_text or "").strip()
+                    if not held:
+                        # Silence-commit (or ghost drop) cleared the interrupt.
+                        self._barge_await_commit = False
+                        self._barge_asr_live = False
             if chunk is None:
                 continue
             if not enabled:
                 continue
             gating = self._echo_gate_active(state)
-            # Digital mute blocks normal ASR, but still allow barge-in to stop TTS.
-            if muted and not gating and not self._barge_asr_live:
+            # Mic mute: do not barge. Laptop speaker→mic echo was soft-pausing TTS
+            # even while muted (old path still watched barge during echo gate).
+            if muted:
+                if self._barge_soft_paused or self._barge_asr_live:
+                    self._force_clear_barge(reason="mic_muted")
                 continue
             if gating:
                 # Benchmark: next clip often arrives while still THINKING. Preempt so
@@ -938,10 +1065,14 @@ class SessionController:
                 continue
             if self._was_gating_asr:
                 self._was_gating_asr = False
-                if self._barge_keep_asr:
+                if self._barge_keep_asr or self._barge_await_commit:
                     # Confirmed barge already seeded ASR with the interrupt — keep it.
+                    # Incomplete interrupts stay live until silence commits the full thought.
                     self._barge_keep_asr = False
-                    self._barge_asr_live = False
+                    if self._barge_await_commit:
+                        self._barge_asr_live = True
+                    else:
+                        self._barge_asr_live = False
                     self._reset_barge_tracker(clear_asr_live=False)
                 else:
                     # Fresh listen window after echo gate; drop leftover TTS bleed.
@@ -954,10 +1085,13 @@ class SessionController:
                             logger.exception("asr reset after echo gate failed")
                     if self.conversation:
                         self.conversation.turn_taker.reset()
-            elif self._barge_asr_live or self._barge_keep_asr:
+            elif self._barge_asr_live or self._barge_keep_asr or self._barge_await_commit:
                 # Left the gate while still capturing a barge utterance.
                 self._barge_keep_asr = False
-                self._barge_asr_live = False
+                if self._barge_await_commit:
+                    self._barge_asr_live = True
+                else:
+                    self._barge_asr_live = False
                 self._reset_barge_tracker(clear_asr_live=False)
             else:
                 self._reset_barge_tracker()
@@ -1020,17 +1154,24 @@ class SessionController:
             if not self._barge_asr_live:
                 self._reset_barge_tracker()
             return False
+        now = time.monotonic()
+        if (
+            not self._barge_soft_paused
+            and not self._barge_asr_live
+            and now < self._barge_cooldown_until
+        ):
+            return False
 
-        thr = float(getattr(self.cfg.session, "barge_in_vad_threshold", 0.50) or 0.50)
-        pause_ms = int(getattr(self.cfg.session, "barge_in_pause_ms", 160) or 160)
+        thr = float(getattr(self.cfg.session, "barge_in_vad_threshold", 0.55) or 0.55)
+        pause_ms = int(getattr(self.cfg.session, "barge_in_pause_ms", 280) or 280)
         confirm_ms = int(
             getattr(self.cfg.session, "barge_in_confirm_ms", None)
-            or getattr(self.cfg.session, "barge_in_hold_ms", 320)
-            or 320
+            or getattr(self.cfg.session, "barge_in_hold_ms", 550)
+            or 550
         )
         confirm_ms = max(confirm_ms, pause_ms)
         abandon_ms = int(getattr(self.cfg.session, "barge_in_abandon_ms", 500) or 500)
-        ratio = float(getattr(self.cfg.session, "barge_in_energy_ratio", 1.8) or 1.8)
+        ratio = float(getattr(self.cfg.session, "barge_in_energy_ratio", 2.5) or 2.5)
         floor = float(getattr(self.cfg.session, "barge_in_energy_floor", 0.025) or 0.025)
         # After TTS ducks, ease slightly for confirm — but not enough for room noise.
         active_floor = floor * (0.75 if self._barge_soft_paused else 1.0)
@@ -1076,8 +1217,24 @@ class SessionController:
 
             # Start barge with energy+VAD; after soft-pause, energy alone can finish
             # confirm (user often pauses mid-interrupt once TTS ducks).
+            # Once ASR already has a real interrupt, raise the floor so room noise
+            # cannot keep resetting quiet_ms / silence and leave us soft-paused forever.
             if self._barge_soft_paused:
-                speech_hit = energy_hit
+                have_interrupt = False
+                if self.conversation:
+                    from me3.conversation.asr_filters import is_weak_barge_interrupt
+
+                    raw = self.conversation.turn_taker.partial_text
+                    p = raw.strip() if isinstance(raw, str) else ""
+                    have_interrupt = bool(p) and not is_weak_barge_interrupt(p)
+                if have_interrupt:
+                    speech_hit = rms >= max(active_floor * 1.6, floor * 1.35)
+                else:
+                    # No ASR yet: keep requiring VAD. Energy-only confirm was
+                    # hard-barging on laptop echo and cancelling replies mid-TTS.
+                    speech_hit = energy_hit and (vad_hit if self.vad is not None else True)
+                    if speech_hit:
+                        speech_hit = rms >= max(active_floor * 1.4, floor * 1.25)
             else:
                 speech_hit = energy_hit and (vad_hit if self.vad is not None else True)
 
@@ -1128,6 +1285,21 @@ class SessionController:
 
         if not confirmed:
             return False
+        # Echo can accumulate confirm_ms with zero/weak ASR — do not cancel the reply.
+        from me3.conversation.asr_filters import is_weak_barge_interrupt
+
+        partial = ""
+        if self.conversation:
+            raw = self.conversation.turn_taker.partial_text
+            partial = raw.strip() if isinstance(raw, str) else ""
+        if not partial or is_weak_barge_interrupt(partial):
+            logger.info(
+                "barge confirm rejected after %.0fms (weak/empty interrupt: %s)",
+                self._barge_speech_ms,
+                (partial[:80] if partial else "(none)"),
+            )
+            self._abandon_soft_barge()
+            return False
         self._hard_barge_in(self._barge_speech_ms)
         return True
 
@@ -1140,6 +1312,8 @@ class SessionController:
         self._barge_vad_buf = np.zeros(0, dtype=np.float32)
         if clear_asr_live:
             self._barge_asr_live = False
+            self._barge_await_commit = False
+        self._barge_soft_pause_mono = None
         self._echo_rms_ema = 0.0
         self._echo_rms_ready = False
 
@@ -1166,33 +1340,80 @@ class SessionController:
                 logger.exception("barge ASR seed failed")
         logger.info("barge ASR capture started (%d chunks)", len(buffered))
 
+    def _force_clear_barge(self, *, reason: str) -> None:
+        """Drop soft-pause / live barge without confirming (mute, echo guard)."""
+        logger.info("barge cleared (%s)", reason)
+        self._barge_soft_paused = False
+        self._barge_soft_pause_mono = None
+        self._barge_quiet_ms = 0.0
+        self._barge_speech_ms = 0.0
+        self._barge_asr_buf.clear()
+        self._barge_vad_buf = np.zeros(0, dtype=np.float32)
+        self._barge_asr_live = False
+        self._barge_keep_asr = False
+        self._barge_await_commit = False
+        self._vad_buf = np.zeros(0, dtype=np.float32)
+        self._vad_in_speech = False
+        cooldown_ms = int(getattr(self.cfg.session, "barge_in_cooldown_ms", 1000) or 1000)
+        self._barge_cooldown_until = time.monotonic() + cooldown_ms / 1000.0
+        if self.playback is not None:
+            try:
+                self.playback.resume()
+            except Exception:
+                logger.exception("playback resume after barge clear failed")
+        if self.asr:
+            try:
+                self.asr.reset_segment()
+            except Exception:
+                logger.exception("asr reset after barge clear failed")
+        if self.conversation:
+            self.conversation.turn_taker.reset()
+
     def _abandon_soft_barge(self) -> None:
         """Quiet after soft-pause: keep interrupt text if ASR heard any; else resume."""
-        from me3.conversation.asr_filters import is_asr_ghost
+        from me3.conversation.asr_filters import is_weak_barge_interrupt
 
         partial = ""
         if self.conversation:
-            partial = (self.conversation.turn_taker.partial_text or "").strip()
-        if partial and not is_asr_ghost(partial):
+            raw = self.conversation.turn_taker.partial_text
+            partial = raw.strip() if isinstance(raw, str) else ""
+        if partial and not is_weak_barge_interrupt(partial):
             logger.info(
                 "barge soft-pause quiet → confirm with captured interrupt: %s",
                 partial[:100],
             )
             self._hard_barge_in(max(self._barge_speech_ms, 1.0))
             return
+        if partial:
+            logger.info(
+                "barge soft-pause abandoned after %.0fms quiet (weak interrupt: %s)",
+                self._barge_quiet_ms,
+                partial[:80],
+            )
+        else:
+            logger.info(
+                "barge soft-pause abandoned after %.0fms quiet (no interrupt text)",
+                self._barge_quiet_ms,
+            )
         was_live = self._barge_asr_live
-        logger.info(
-            "barge soft-pause abandoned after %.0fms quiet (no interrupt text)",
-            self._barge_quiet_ms,
-        )
         self._barge_soft_paused = False
+        self._barge_soft_pause_mono = None
         self._barge_quiet_ms = 0.0
+        self._barge_speech_ms = 0.0
         self._barge_asr_buf.clear()
         self._barge_vad_buf = np.zeros(0, dtype=np.float32)
         self._barge_asr_live = False
         self._barge_keep_asr = False
         self._vad_buf = np.zeros(0, dtype=np.float32)
         self._vad_in_speech = False
+        cooldown_ms = int(getattr(self.cfg.session, "barge_in_cooldown_ms", 1000) or 1000)
+        self._barge_cooldown_until = time.monotonic() + cooldown_ms / 1000.0
+        # Resume the reply that soft-pause muted (false barge / echo).
+        if self.playback is not None:
+            try:
+                self.playback.resume()
+            except Exception:
+                logger.exception("playback resume after abandoned barge failed")
         if was_live and self.asr:
             try:
                 self.asr.reset_segment()
@@ -1202,14 +1423,20 @@ class SessionController:
             self.conversation.turn_taker.reset()
 
     def _soft_barge_pause(self) -> None:
-        """Duck TTS immediately and start capturing the interrupt into ASR."""
+        """Mute TTS (keep queue) and start capturing the interrupt into ASR."""
         self._barge_soft_paused = True
         self._barge_quiet_ms = 0.0
+        self._barge_soft_pause_mono = time.monotonic()
         logger.info("barge soft-pause after %.0fms — capturing interrupt", self._barge_speech_ms)
-        if self.playback:
-            with self._lock:
-                self.utterance_generation = self.playback.flush()
-                self._audio_out_marked = False
+        # Pause, do not flush: laptop echo was wiping replies on every false soft-pause.
+        if self.playback is not None:
+            try:
+                self.playback.pause()
+            except Exception:
+                logger.exception("playback pause for soft barge failed")
+                with self._lock:
+                    self.utterance_generation = self.playback.flush()
+                    self._audio_out_marked = False
         # Start ASR on the interrupt right away (before confirm cancels the LLM).
         self._seed_barge_asr()
 
@@ -1219,7 +1446,8 @@ class SessionController:
 
         partial = ""
         if self.conversation:
-            partial = (self.conversation.turn_taker.partial_text or "").strip()
+            raw = self.conversation.turn_taker.partial_text
+            partial = raw.strip() if isinstance(raw, str) else ""
         mark("interrupted")
         logger.info(
             "barge-in confirmed after %.0fms — interrupt so far: %s",
@@ -1230,6 +1458,7 @@ class SessionController:
         self._seed_barge_asr()
         self._barge_keep_asr = True
         self._barge_soft_paused = False
+        self._barge_soft_pause_mono = None
         self._barge_speech_ms = 0.0
         self._barge_asr_buf.clear()
         # No echo hangover wipe — continue listening to the same utterance.
@@ -1239,13 +1468,46 @@ class SessionController:
         if self.conversation:
             self.conversation.cancel_active(reason="barge_in")
             self.conversation.overlap.reset()
-            # Keep turn_taker / ASR partials from the interrupt — do not reset.
+            # Keep turn_taker / ASR partials. Only commit finished thoughts —
+            # early commit of "can you tell me" while the user was still saying
+            # "more about evolution" split the interrupt across two turns.
+            from me3.conversation.asr_filters import is_asr_ghost, is_weak_barge_interrupt
+
+            tt = self.conversation.turn_taker
+            raw = tt.partial_text
+            partial = raw.strip() if isinstance(raw, str) else ""
+            if partial and is_weak_barge_interrupt(partial):
+                logger.info("barge hard-confirm dropped weak interrupt: %s", partial[:80])
+                tt.reset()
+            elif partial and not is_asr_ghost(partial) and not tt.is_incomplete(partial):
+                self._barge_await_commit = False
+                tt.reset()
+                self.conversation.commit_user_turn(partial, speculative=True)
+            elif partial and not is_asr_ghost(partial):
+                # Still mid-phrase: hold capture open until silence endpoint.
+                self._barge_await_commit = True
+                self._barge_asr_live = True
+                tt.on_speech()
+                logger.info(
+                    "barge holding incomplete interrupt for silence commit: %s",
+                    partial[:100],
+                )
+            elif partial:
+                self._barge_await_commit = True
+                self._barge_asr_live = True
+                tt.on_speech()
         self._set_state("listening")
 
     def _forward_asr(self, chunk: np.ndarray, state: SessionState) -> None:
         if not self.asr:
             return
         self._vad_buf = np.concatenate([self._vad_buf, chunk])
+        # During barge capture, silence must be driven by ASR text growth only.
+        # Laptop room noise / residual TTS kept VAD "speech" true and reset the
+        # turn-taker clock forever (partial visible in UI, never committed).
+        barge_capture = (
+            self._barge_asr_live or self._barge_soft_paused or self._barge_await_commit
+        )
         while len(self._vad_buf) >= WINDOW:
             frame = self._vad_buf[:WINDOW]
             self._vad_buf = self._vad_buf[WINDOW:]
@@ -1265,7 +1527,7 @@ class SessionController:
 
                 mark("vad_end")
                 self._vad_in_speech = False
-            if speech and self.conversation:
+            if speech and self.conversation and not barge_capture:
                 self.conversation.on_user_speech()
             try:
                 self.asr.accept_pcm(frame, block=True)

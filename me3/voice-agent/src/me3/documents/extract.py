@@ -1,10 +1,14 @@
 """Text extraction per format, with provenance labels (page, slide, sheet rows, lines).
 
-No new dependencies: OOXML (docx, pptx, xlsx), OpenDocument (odt, ods, odp) and EPUB are zip
-packages of XML, read with the stdlib. PDF uses pypdf, which ME3 already depends on.
+No new dependencies for text: OOXML (docx, pptx, xlsx), OpenDocument (odt, ods, odp) and EPUB
+are zip packages of XML, read with the stdlib. PDF uses pypdf, which ME3 already depends on.
 HTML, JSON, XML, RTF, CSV/TSV and plain text use the stdlib too. Legacy binary Office files
 (.doc, .xls, .ppt) get a best-effort scan for readable text runs: words are recovered,
 numbers in .xls and layout are not.
+
+Optional media path (``MediaOptions``): sparse PDF pages and OOXML images are OCR'd /
+captioned into the same labeled pieces so figures enter FTS. Backends are optional — see
+``me3.documents.media``.
 
 Each extractor returns labeled pieces ``(label, text)``; ``pack`` groups them into chunks of
 roughly ``chunk_chars`` and records a location such as ``page 3`` or ``pages 2 - 3``.
@@ -28,6 +32,15 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from typing import Iterator
+
+from me3.documents.media import (
+    MediaOptions,
+    enrich_images,
+    ooxml_docx_images,
+    ooxml_slide_images,
+    pdf_embedded_images,
+    render_pdf_page,
+)
 
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 
@@ -182,10 +195,16 @@ def extract_csv(data: bytes, limit: int, rows_per_piece: int = 25, delimiter: st
 # --- pdf ---
 
 
-def extract_pdf(data: bytes, limit: int, max_seconds: float = 120.0) -> Extracted:
+def extract_pdf(
+    data: bytes,
+    limit: int,
+    max_seconds: float = 120.0,
+    media: MediaOptions | None = None,
+) -> Extracted:
     from pypdf import PdfReader
 
     res = Extracted()
+    opts = media or MediaOptions(enabled=False)
     reader = PdfReader(io.BytesIO(data))
     if reader.is_encrypted:
         try:
@@ -196,8 +215,9 @@ def extract_pdf(data: bytes, limit: int, max_seconds: float = 120.0) -> Extracte
             res.notes.append("encrypted pdf skipped")
             return res
     t0 = time.monotonic()
-    empty = failed = 0
+    empty = failed = media_hits = 0
     total = len(reader.pages)
+    budget = [opts.max_images_per_file]
     for i, page in enumerate(reader.pages, 1):
         if time.monotonic() - t0 > max_seconds:
             res.notes.append(f"pdf stopped after {max_seconds:.0f}s at page {i - 1} of {total}")
@@ -207,12 +227,47 @@ def extract_pdf(data: bytes, limit: int, max_seconds: float = 120.0) -> Extracte
         except Exception:  # noqa: BLE001 - one bad page must not lose the document
             failed += 1
             continue
-        if not text:
-            empty += 1
+        if text:
+            res.items.extend(_split_long(f"page {i}", text, limit))
+        sparse = len(re.findall(r"[A-Za-z0-9]", text)) < opts.min_page_chars
+        # Text-rich pages can still hide captions/callouts inside figures (e.g. a
+        # gray "In Laguna province…" box under a photo). Run media only when the
+        # page is sparse/scanned or names a FIGURE — one page render covers the
+        # photo + callout without OCR'ing every embedded XObject separately.
+        has_figure_ref = bool(re.search(r"\b(?:FIGURE|Figure|Fig\.?)\s*\d", text or ""))
+        if not opts.enabled:
+            if not text:
+                empty += 1
             continue
-        res.items.extend(_split_long(f"page {i}", text, limit))
+        if not (sparse or has_figure_ref):
+            if not text:
+                empty += 1
+            continue
+        labeled: list[tuple[str, bytes]] = []
+        rendered = render_pdf_page(data, i - 1, scale=1.25)
+        if rendered:
+            labeled.append((f"page {i} (ocr)", rendered))
+        else:
+            # Render unavailable: fall back to embedded images on this page only.
+            for j, raw in enumerate(pdf_embedded_images(page), 1):
+                labeled.append((f"page {i} figure {j}", raw))
+        if not labeled:
+            if not text:
+                empty += 1
+            continue
+        before = len(res.items)
+        res.items.extend(enrich_images(labeled, opts, notes=res.notes, budget=budget))
+        if len(res.items) > before:
+            media_hits += 1
+        elif not text:
+            empty += 1
     if empty:
-        res.notes.append(f"{empty} page(s) had no extractable text (scanned images are not OCRed)")
+        res.notes.append(
+            f"{empty} page(s) had no extractable text"
+            + (" after OCR/caption attempt" if opts.enabled else " (enable media OCR for scans)")
+        )
+    if media_hits:
+        res.notes.append(f"{media_hits} page(s) gained text from OCR/figures")
     if failed:
         res.notes.append(f"{failed} page(s) could not be read")
     return res
@@ -231,8 +286,9 @@ def _part(z: zipfile.ZipFile, name: str) -> bytes:
     return z.read(name)
 
 
-def extract_docx(data: bytes, limit: int) -> Extracted:
+def extract_docx(data: bytes, limit: int, media: MediaOptions | None = None) -> Extracted:
     res = Extracted()
+    opts = media or MediaOptions(enabled=False)
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         root = _xml(_part(z, "word/document.xml"))
     paras = []
@@ -241,11 +297,18 @@ def extract_docx(data: bytes, limit: int) -> Extracted:
         if text:
             paras.append(text)
     res.items.extend(_group_lines("paragraphs", paras, 12, limit))
+    if opts.enabled:
+        budget = [opts.max_images_per_file]
+        figs = enrich_images(ooxml_docx_images(data), opts, notes=res.notes, budget=budget)
+        if figs:
+            res.items.extend(figs)
+            res.notes.append(f"{len(figs)} document figure(s) transcribed")
     return res
 
 
-def extract_pptx(data: bytes, limit: int) -> Extracted:
+def extract_pptx(data: bytes, limit: int, media: MediaOptions | None = None) -> Extracted:
     res = Extracted()
+    opts = media or MediaOptions(enabled=False)
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         def _num(n: str) -> int:
             return int(re.search(r"(\d+)\.xml$", n).group(1))  # type: ignore[union-attr]
@@ -263,6 +326,12 @@ def extract_pptx(data: bytes, limit: int) -> Extracted:
             text = "\n".join(t for t in texts if t)
             if text:
                 res.items.extend(_split_long(f"slide {num}", text, limit))
+    if opts.enabled:
+        budget = [opts.max_images_per_file]
+        figs = enrich_images(ooxml_slide_images(data), opts, notes=res.notes, budget=budget)
+        if figs:
+            res.items.extend(figs)
+            res.notes.append(f"{len(figs)} slide figure(s) transcribed")
     return res
 
 
@@ -568,7 +637,16 @@ def extract_legacy_scan(data: bytes, limit: int) -> Extracted:
     return res
 
 
-def extract(fmt: str, data: bytes, *, chunk_chars: int, max_seconds: float = 120.0, max_file_chars: int = 40_000_000) -> Extracted:
+def extract(
+    fmt: str,
+    data: bytes,
+    *,
+    chunk_chars: int,
+    max_seconds: float = 120.0,
+    max_file_chars: int = 40_000_000,
+    media: MediaOptions | dict | None = None,
+) -> Extracted:
+    opts = media if isinstance(media, MediaOptions) else MediaOptions.from_dict(media)
     if fmt in ("md", "txt"):
         res = extract_markdown_text(data, chunk_chars)
     elif fmt == "csv":
@@ -576,11 +654,11 @@ def extract(fmt: str, data: bytes, *, chunk_chars: int, max_seconds: float = 120
     elif fmt == "tsv":
         res = extract_csv(data, chunk_chars, delimiter="\t")
     elif fmt == "pdf":
-        res = extract_pdf(data, chunk_chars, max_seconds)
+        res = extract_pdf(data, chunk_chars, max_seconds, media=opts)
     elif fmt == "docx":
-        res = extract_docx(data, chunk_chars)
+        res = extract_docx(data, chunk_chars, media=opts)
     elif fmt == "pptx":
-        res = extract_pptx(data, chunk_chars)
+        res = extract_pptx(data, chunk_chars, media=opts)
     elif fmt == "xlsx":
         res = extract_xlsx(data, chunk_chars)
     elif fmt in ("odt", "ods", "odp"):

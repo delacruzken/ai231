@@ -70,6 +70,48 @@ class MockPublisher:
         self.last_publish = result
         return result
 
+    def create_repository_with_readme(
+        self,
+        name: str,
+        *,
+        readme: str,
+        description: str = "",
+        private: bool = False,
+        confirm: bool = False,
+        files: dict[str, str] | None = None,
+        enable_pages: bool = True,
+    ) -> dict[str, Any]:
+        if not confirm:
+            raise RuntimeError("confirm=true is required to create a GitHub repository")
+        from me3.publication.repo_name import slugify_repo_name
+
+        repo = slugify_repo_name(name)
+        sha = uuid4().hex
+        payload = dict(files or {})
+        payload.setdefault("README.md", readme or f"# {repo}\n")
+        pages_url = None if private or not enable_pages else f"https://{self.owner}.github.io/{repo}"
+        result = {
+            "provider": self.provider,
+            "action": "create_repository",
+            "owner": self.owner,
+            "repo": repo,
+            "html_url": f"https://github.com/{self.owner}/{repo}",
+            "clone_url": f"https://github.com/{self.owner}/{repo}.git",
+            "readme_url": f"https://github.com/{self.owner}/{repo}/blob/main/README.md",
+            "files": sorted(payload.keys()),
+            "file_count": len(payload),
+            "commit_sha": sha,
+            "commit_url": f"https://github.com/{self.owner}/{repo}/commit/{sha}",
+            "branch": "main",
+            "pages_url": pages_url,
+            "pages_status": "built" if pages_url else None,
+            "description": description,
+            "private": private,
+            "readme_chars": len(readme or ""),
+        }
+        self.last_publish = result
+        return result
+
     def validate_pages(
         self,
         *,

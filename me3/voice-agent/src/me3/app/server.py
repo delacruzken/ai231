@@ -132,6 +132,8 @@ def create_app(controller: SessionController | None = None) -> FastAPI:
         cfg.documents,
         ROOT / "workspaces" / "documents" / "uploads",
         on_event=broadcast,
+        anthropic_api_key=secrets.anthropic_api_key,
+        anthropic_model=cfg.models.llm,
     )
 
     ctrl.tasks.documents.recover_interrupted()

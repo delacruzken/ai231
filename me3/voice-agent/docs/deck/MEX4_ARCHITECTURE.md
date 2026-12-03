@@ -140,7 +140,7 @@ python -m me3.documents     →  WAL batched write                    → FTS5 +
 
 | Piece | Implementation | Notes for deck |
 |---|---|---|
-| Formats | md/txt, csv/tsv, pdf, docx/pptx/xlsx, odt/ods/odp, html, json, xml, rtf, epub; legacy doc/xls/ppt best-effort | No OCR (scanned pages = empty) |
+| Formats | md/txt, csv/tsv, pdf, docx/pptx/xlsx, odt/ods/odp, html, json, xml, rtf, epub; legacy doc/xls/ppt best-effort | Optional OCR/captions for sparse PDF pages + OOXML figures (`documents-media` + Anthropic) |
 | Index | SQLite `doc_chunks` + external-content FTS5 | Text stored once; WAL; ~1 GB zip sized limits |
 | Retrieval | Porter FTS, selective candidates, IDF coverage rerank | Local ms–subsecond typical |
 | Activation | One active set; new upload replaces old | Mid-session replace changes answers |
@@ -219,7 +219,7 @@ python -m me3.documents     →  WAL batched write                    → FTS5 +
 | Challenge | Our stance |
 |---|---|
 | ASR mangling rare names (ME3 GCash demo) | Keep Kroko; rely on `alternate_queries` + future fuzzy recovery — not full cloud ASR |
-| Scanned PDFs / charts | No OCR yet — declare as limit |
+| Scanned PDFs / charts | Ingest OCR (rapidocr/tesseract) + Haiku vision captions → same FTS chunks; install `documents-media` |
 | Everyday-word FTS on huge indexes | Tuned query plan; worst-case still higher latency |
 | Cloud RAG instead of local FTS | Rejected as primary: check-day zip, latency, cost, CRAG offline pages |
 | Mid-session re-upload | Replaces active set immediately |
@@ -250,7 +250,7 @@ python -m me3.documents     →  WAL batched write                    → FTS5 +
 7. Tools / MCP table  
 8. Eval table + honesty labels  
 9. Demo steps  
-10. Challenges / next (`crb` adapter, OCR, Pi timing)
+10. Challenges / next (`crb` adapter, Pi timing, image-heavy ViDoRe packs)
 
 ---
 

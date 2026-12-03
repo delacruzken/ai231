@@ -32,6 +32,7 @@ from uuid import uuid4
 
 from me3.config import DocumentsConfig
 from me3.documents.extract import format_for
+from me3.documents.media import MediaOptions
 from me3.documents.store import DocumentStore
 from me3.documents.worker import close_zips, process_member
 
@@ -135,17 +136,34 @@ def _worker_count(cfg: DocumentsConfig) -> int:
     return cfg.workers if cfg.workers > 0 else max(1, (os.cpu_count() or 2) - 1)
 
 
-def _results(zip_path: Path, members: list[_Member], cfg: DocumentsConfig) -> Iterator[dict[str, Any]]:
+def _results(
+    zip_path: Path,
+    members: list[_Member],
+    cfg: DocumentsConfig,
+    *,
+    media: dict[str, Any] | None = None,
+    on_start: Callable[[str], None] | None = None,
+) -> Iterator[dict[str, Any]]:
     """Yield extraction results in zip order, inline or from a pool of spawned workers."""
     workers = _worker_count(cfg)
+    started = on_start or (lambda _name: None)
 
     def args(m: _Member) -> tuple:
         fmt, _ = format_for(m.name)
-        return (str(zip_path), m.name, fmt or "", cfg.chunk_chars, cfg.max_file_seconds, cfg.max_file_chars)
+        return (
+            str(zip_path),
+            m.name,
+            fmt or "",
+            cfg.chunk_chars,
+            cfg.max_file_seconds,
+            cfg.max_file_chars,
+            media,
+        )
 
     if workers <= 1 or len(members) < cfg.parallel_min_members:
         try:
             for m in members:
+                started(m.name)
                 yield process_member(*args(m))
         finally:
             close_zips()
@@ -161,6 +179,7 @@ def _results(zip_path: Path, members: list[_Member], cfg: DocumentsConfig) -> It
             limit = 1 if queue and queue[0][1] > 0 else workers * 3
             while queue and len(window) < limit:
                 m, attempt = queue.popleft()
+                started(m.name)
                 window.append((m, attempt, pool.submit(process_member, *args(m))))
             m, attempt, fut = window.popleft()
             try:
@@ -188,6 +207,8 @@ def ingest_zip(
     cfg: DocumentsConfig,
     progress: Callable[[dict[str, Any]], None] | None = None,
     activate_early: bool = False,
+    anthropic_api_key: str = "",
+    anthropic_model: str = "claude-haiku-4-5",
 ) -> dict[str, Any]:
     """Index a zip as a new document set and return its summary.
 
@@ -205,6 +226,33 @@ def ingest_zip(
     set_id = store.create_set(name, expected_files=len(members), activate=activate_early)
     chunk_total = indexed_files = done = batch = 0
     last_commit = last_emit = time.monotonic()
+    media_opts = MediaOptions.from_documents_config(
+        cfg,
+        anthropic_api_key=anthropic_api_key,
+        anthropic_model=anthropic_model,
+    )
+    media = media_opts.to_dict()
+    workers = _worker_count(cfg)
+    parallel = workers > 1 and len(members) >= cfg.parallel_min_members
+    logger.info(
+        "document ingest start name=%s set=%s members=%d plan_skipped=%d workers=%d parallel=%s "
+        "media_enabled=%s ocr=%s/%s caption=%s/%s",
+        name,
+        set_id,
+        len(members),
+        len(skipped_list),
+        workers,
+        parallel,
+        media_opts.enabled,
+        media_opts.ocr,
+        media_opts.ocr_backend,
+        media_opts.caption,
+        media_opts.caption_backend,
+    )
+    for item in skipped_list[:20]:
+        logger.info("document plan skip path=%s reason=%s", item.get("path"), item.get("reason"))
+    if len(skipped_list) > 20:
+        logger.info("document plan skip … %d more", len(skipped_list) - 20)
 
     def report(state: str, current: str, *, force: bool = False) -> None:
         nonlocal last_emit
@@ -216,19 +264,36 @@ def ingest_zip(
 
     report("indexing", "", force=True)
     try:
-        for res in _results(zip_path, members, cfg):
+        def on_start(member_name: str) -> None:
+            # Emit before a slow OCR/parse so the UI does not sit at 0% with no filename.
+            logger.info(
+                "document extract start file=%s (%d/%d pending)",
+                member_name,
+                done + 1,
+                len(members),
+            )
+            report("indexing", member_name)
+
+        for res in _results(zip_path, members, cfg, media=media, on_start=on_start):
             done += 1
             member_name = res["name"]
             if res["error"]:
-                logger.warning("could not read %s: %s", member_name, res["error"])
+                logger.warning("document extract fail file=%s error=%s", member_name, res["error"])
                 skips.add(member_name, f"could not read: {res['error']}")
             else:
                 for note in res["notes"]:
-                    skips.add(member_name, f"note: {note}")
+                    # Notes are diagnostics (e.g. OCR hits), not skipped files.
+                    logger.info("document extract note file=%s note=%s", member_name, note)
                 chunks = res["chunks"]
                 if not chunks:
+                    logger.info("document extract empty file=%s", member_name)
                     skips.add(member_name, "no extractable text")
                 elif chunk_total + len(chunks) > cfg.max_chunks:
+                    logger.warning(
+                        "document ingest stopped at section limit max_chunks=%d file=%s",
+                        cfg.max_chunks,
+                        member_name,
+                    )
                     skips.add("(rest of archive)", f"stopped at the {cfg.max_chunks} section limit")
                     break
                 else:
@@ -236,10 +301,19 @@ def ingest_zip(
                     chunk_total += len(chunks)
                     indexed_files += 1
                     batch += 1
+                    logger.info(
+                        "document extract ok file=%s fmt=%s chunks=%d total_chunks=%d done=%d/%d",
+                        member_name,
+                        res["fmt"],
+                        len(chunks),
+                        chunk_total,
+                        done,
+                        len(members),
+                    )
             if batch >= 300 or (batch and time.monotonic() - last_commit >= 1.0):
                 store.commit()
                 batch, last_commit = 0, time.monotonic()
-            report("indexing", member_name)
+            report("indexing", member_name, force=True)
         store.commit()
         report("indexing", "", force=True)
         ready = indexed_files > 0
@@ -256,6 +330,16 @@ def ingest_zip(
         raise IngestRejected(str(exc)) from exc
     summary = store.get_set(set_id) or {}
     summary["seconds"] = round(time.monotonic() - t0, 2)
+    logger.info(
+        "document ingest done name=%s set=%s status=%s files=%s chunks=%s skipped=%d seconds=%.2f",
+        name,
+        set_id,
+        summary.get("status"),
+        summary.get("file_count"),
+        summary.get("chunk_count"),
+        len(skips.report()),
+        summary["seconds"],
+    )
     return summary
 
 
@@ -268,11 +352,16 @@ class IngestJobs:
         cfg: DocumentsConfig,
         uploads_dir: Path,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        *,
+        anthropic_api_key: str = "",
+        anthropic_model: str = "claude-haiku-4-5",
     ):
         self.store = store
         self.cfg = cfg
         self.uploads_dir = uploads_dir
         self.on_event = on_event or (lambda _e: None)
+        self.anthropic_api_key = anthropic_api_key
+        self.anthropic_model = anthropic_model
         self._lock = threading.Lock()
         self._job: dict[str, Any] | None = None
 
@@ -306,6 +395,7 @@ class IngestJobs:
         self.on_event({"type": "documents", **snap})
 
     def _run(self, job_id: str, upload: Path, name: str, delete_after: bool) -> None:
+        logger.info("document job start id=%s name=%s upload=%s", job_id, name, upload)
         try:
             def progress(p: dict[str, Any]) -> None:
                 self._update(
@@ -313,7 +403,16 @@ class IngestJobs:
                     files_indexed=p.get("files_indexed", 0), chunks=p.get("chunks", 0),
                 )
 
-            summary = ingest_zip(self.store, upload, name=name, cfg=self.cfg, progress=progress, activate_early=True)
+            summary = ingest_zip(
+                self.store,
+                upload,
+                name=name,
+                cfg=self.cfg,
+                progress=progress,
+                activate_early=True,
+                anthropic_api_key=self.anthropic_api_key,
+                anthropic_model=self.anthropic_model,
+            )
             if summary.get("status") == "ready":
                 self._update(state="ready", set_id=summary["id"], skipped=summary.get("skipped", [])[:50], current="")
             else:

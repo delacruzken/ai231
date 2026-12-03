@@ -342,6 +342,12 @@ class MockLLM(BaseLLM):
                     f"Published commit {(pub.get('commit_sha') or '')[:8]}. "
                     + (f"Pages: {url}" if url else "Pages check pending.")
                 )
+            elif name == "publish_repo":
+                repo = r.get("repository") or {}
+                parts.append(
+                    f"Created repository {repo.get('repo') or 'unknown'} at "
+                    f"{repo.get('html_url') or 'GitHub'}."
+                )
             elif name == "publish_status":
                 pages = r.get("pages") or {}
                 parts.append(

@@ -916,6 +916,14 @@ details.diagnostics pre {
   margin: 0.2rem 0;
 }
 
+.doc-current {
+  font-size: 0.75rem;
+  color: var(--ink);
+  margin: 0.15rem 0 0.25rem;
+  overflow-wrap: anywhere;
+  opacity: 0.9;
+}
+
 .doc-error {
   font-size: 0.8rem;
   color: var(--warn);
@@ -923,18 +931,41 @@ details.diagnostics pre {
   overflow-wrap: anywhere;
 }
 
+.doc-progress {
+  margin: 0.35rem 0 0.55rem;
+  padding: 0.55rem 0.65rem;
+  background: rgba(61, 156, 240, 0.08);
+  border: 1px solid rgba(61, 156, 240, 0.28);
+  border-radius: 0.45rem;
+}
+
 .doc-bar {
-  height: 6px;
+  height: 10px;
   background: #223047;
-  border-radius: 3px;
+  border-radius: 5px;
   overflow: hidden;
-  margin: 0.3rem 0;
+  margin: 0.45rem 0 0.25rem;
 }
 
 .doc-bar-fill {
   height: 100%;
   background: var(--accent);
   transition: width 0.3s ease;
+}
+
+.doc-bar.indeterminate .doc-bar-fill {
+  width: 36%;
+  transition: none;
+  animation: doc-bar-slide 1.15s ease-in-out infinite;
+}
+
+@keyframes doc-bar-slide {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
 }
 
 .doc-actions {

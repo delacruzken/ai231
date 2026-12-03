@@ -787,6 +787,7 @@ type DocJob = {
   total: number;
   files_indexed?: number;
   chunks?: number;
+  current?: string;
   error?: string | null;
 } | null;
 type PickedFile = { file: File; path: string };
@@ -794,9 +795,26 @@ type PickedFile = { file: File; path: string };
 let docSummary: DocSummary = null;
 let docJob: DocJob = null;
 let docUpload = { busy: false, pct: 0, label: "", error: "" };
+let docPollTimer: number | null = null;
 
 function docJobActive(): boolean {
   return !!docJob && (docJob.state === "queued" || docJob.state === "indexing");
+}
+
+function ensureDocPoll() {
+  if (docJobActive()) {
+    if (docPollTimer != null) return;
+    docPollTimer = window.setInterval(() => {
+      void refreshDocuments();
+      if (!docJobActive() && docPollTimer != null) {
+        window.clearInterval(docPollTimer);
+        docPollTimer = null;
+      }
+    }, 1500);
+  } else if (docPollTimer != null) {
+    window.clearInterval(docPollTimer);
+    docPollTimer = null;
+  }
 }
 
 async function refreshDocuments() {
@@ -807,6 +825,7 @@ async function refreshDocuments() {
     const data = await res.json();
     docSummary = data.summary || null;
     docJob = data.job || null;
+    ensureDocPoll();
     render();
   } catch {
     /* ignore */
@@ -861,6 +880,7 @@ function uploadDocuments(picked: PickedFile[]) {
     if (xhr.status === 202) {
       try {
         docJob = JSON.parse(xhr.responseText);
+        ensureDocPoll();
       } catch {
         /* status poll will fill it in */
       }
@@ -906,8 +926,19 @@ async function filesFromDrop(dt: DataTransfer): Promise<PickedFile[]> {
   return out;
 }
 
-function progressBar(pct: number): string {
-  return `<div class="doc-bar"><div class="doc-bar-fill" style="width:${Math.max(0, Math.min(100, pct))}%"></div></div>`;
+function progressBar(pct: number, opts?: { indeterminate?: boolean; label?: string }): string {
+  const label = opts?.label ? ` aria-label="${escapeHtml(opts.label)}"` : "";
+  if (opts?.indeterminate) {
+    return `<div class="doc-bar indeterminate" role="progressbar" aria-valuetext="in progress"${label}><div class="doc-bar-fill"></div></div>`;
+  }
+  const clamped = Math.max(0, Math.min(100, pct));
+  return `<div class="doc-bar" role="progressbar" aria-valuenow="${clamped}" aria-valuemin="0" aria-valuemax="100"${label}><div class="doc-bar-fill" style="width:${clamped}%"></div></div>`;
+}
+
+function shortDocPath(path: string): string {
+  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (parts.length <= 2) return path;
+  return `…/${parts.slice(-2).join("/")}`;
 }
 
 function renderDocumentsPanel(): string {
@@ -915,12 +946,31 @@ function renderDocumentsPanel(): string {
   const locked = docUpload.busy || indexing;
   const parts: string[] = [];
   if (docUpload.busy) {
-    parts.push(`<div class="doc-line">Uploading ${escapeHtml(docUpload.label)} · ${docUpload.pct}%</div>${progressBar(docUpload.pct)}`);
-  } else if (indexing && docJob) {
-    const pct = docJob.total ? Math.round((docJob.done / docJob.total) * 100) : 0;
     parts.push(
-      `<div class="doc-line">Indexing ${docJob.done} / ${docJob.total} files · ${docJob.chunks ?? 0} sections</div>${progressBar(pct)}` +
-        `<div class="doc-hint">You can already ask questions; answers cover what is indexed so far.</div>`
+      `<div class="doc-progress">` +
+        `<div class="doc-line"><strong>Uploading</strong> ${escapeHtml(docUpload.label)} · ${docUpload.pct}%</div>` +
+        `${progressBar(docUpload.pct, { label: `Upload ${docUpload.pct}%` })}` +
+        `</div>`
+    );
+  } else if (indexing && docJob) {
+    const known = docJob.total > 0;
+    const pct = known ? Math.round((docJob.done / docJob.total) * 100) : 0;
+    // Keep the bar moving until the first file finishes (OCR can take a while).
+    const indeterminate = docJob.state === "queued" || !known || docJob.done === 0;
+    const title =
+      docJob.state === "queued"
+        ? "Queued"
+        : known
+          ? `Indexing ${docJob.done} / ${docJob.total} files · ${pct}%`
+          : "Indexing…";
+    const current = docJob.current ? shortDocPath(docJob.current) : "";
+    parts.push(
+      `<div class="doc-progress">` +
+        `<div class="doc-line"><strong>${escapeHtml(title)}</strong>${docJob.name ? ` · ${escapeHtml(docJob.name)}` : ""} · ${docJob.chunks ?? 0} sections</div>` +
+        `${progressBar(pct, { indeterminate, label: title })}` +
+        (current ? `<div class="doc-current">Working on ${escapeHtml(current)}</div>` : "") +
+        `<div class="doc-hint">You can already ask questions; answers cover what is indexed so far.</div>` +
+        `</div>`
     );
   }
   const err = docUpload.error || (docJob?.state === "failed" ? docJob.error || "Indexing failed" : "");
@@ -1364,6 +1414,7 @@ function onMessage(data: any) {
     // Before the session branch: these events also carry a `state` field.
     const { type: _t, ...job } = data;
     docJob = job as DocJob;
+    ensureDocPoll();
     if (data.state === "ready" || data.state === "failed") void refreshDocuments();
     else render();
     return;

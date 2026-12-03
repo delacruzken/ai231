@@ -37,12 +37,20 @@ def process_member(
     chunk_chars: int,
     max_seconds: float,
     max_file_chars: int,
+    media: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read one member and return its chunks. Never raises: errors come back as data."""
     out: dict[str, Any] = {"name": name, "fmt": fmt, "chunks": [], "notes": [], "error": None}
     try:
         data = _zip(zip_path).read(name)
-        res = extract(fmt, data, chunk_chars=chunk_chars, max_seconds=max_seconds, max_file_chars=max_file_chars)
+        res = extract(
+            fmt,
+            data,
+            chunk_chars=chunk_chars,
+            max_seconds=max_seconds,
+            max_file_chars=max_file_chars,
+            media=media,
+        )
         out["chunks"] = pack(res.items, chunk_chars)
         out["notes"] = res.notes
     except Exception as exc:  # noqa: BLE001 - one bad file must not fail the set

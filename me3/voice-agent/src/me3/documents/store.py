@@ -303,6 +303,11 @@ class DocumentStore:
                 parts = PurePosixPath(r["path"]).parts
                 if len(parts) > 1:
                     folders[parts[0]] += 1
+            # Informational extract notes were historically stored as "note: …" skip rows.
+            raw_skipped = json.loads(row["skipped_json"] or "[]")
+            real_skipped = [
+                s for s in raw_skipped if not str((s or {}).get("reason") or "").startswith("note:")
+            ]
             summary = {
                 "name": row["name"],
                 "status": row["status"],
@@ -313,7 +318,7 @@ class DocumentStore:
                 ).fetchone()[0],
                 "formats": dict(formats),
                 "folders": [f for f, _ in folders.most_common(15)],
-                "skipped": len(json.loads(row["skipped_json"] or "[]")),
+                "skipped": len(real_skipped),
             }
             self._summary_cache = (key, summary)
             return dict(summary)

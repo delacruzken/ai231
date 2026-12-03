@@ -188,13 +188,17 @@ class AudioPlayback:
         self._lock = threading.Lock()
         self._stream = None
         self._generation = 0  # bump on flush to invalidate in-flight audio
+        self._paused = False  # soft barge: hold queue, output silence
         self.underruns = 0
 
     def _callback(self, outdata, frames, time_info, status):  # noqa: ARG002
         if status:
             logger.debug("playback status: %s", status)
         with self._lock:
-            need = frames * self.channels
+            if self._paused:
+                # Keep the queue intact so a false barge can resume the reply.
+                outdata.fill(0)
+                return
             if len(self._buf) < frames:
                 self.underruns += 1
                 chunk = np.zeros(frames, dtype=np.float32)
@@ -237,8 +241,23 @@ class AudioPlayback:
         """Drop all queued playback (OFF / cancel). Returns new generation id."""
         with self._lock:
             self._buf = np.zeros(0, dtype=np.float32)
+            self._paused = False
             self._generation += 1
             return self._generation
+
+    def pause(self) -> None:
+        """Mute output but keep the queue (soft barge — resumable)."""
+        with self._lock:
+            self._paused = True
+
+    def resume(self) -> None:
+        """Continue playback after a soft barge that was abandoned."""
+        with self._lock:
+            self._paused = False
+
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused
 
     def play(self, samples: np.ndarray, sample_rate: int, generation: int | None = None) -> bool:
         """Enqueue mono float32 audio. Returns False if generation was invalidated."""

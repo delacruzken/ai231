@@ -211,14 +211,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "jobs_submit",
         "description": (
             "Submit a coding/build job to the OpenCode worker. Call this whenever the owner "
-            "wants a site, website, landing page, app, or coding job built/created/started/"
-            "submitted, or says proceed/go ahead after agreeing on such work. Only one active "
-            "job is allowed — if busy, report that instead of pretending to submit. Confirm "
-            "submission by describing the work and that it is building — never read the job "
-            "id aloud. Do not claim the work is finished until jobs_status says completed. "
-            "If the owner also asked to publish to GitHub Pages in the same request, set "
-            "publish_when_done=true so the session publishes automatically when the build "
-            "finishes and announces the Pages link."
+            "wants a site, website, landing page, app, coding job, OR a new GitHub repository "
+            "with a README / summary. Only one active job is allowed — if busy, report that "
+            "instead of pretending to submit. Confirm submission by describing the work — "
+            "never read the job id aloud. Do not claim finished until jobs_status says completed. "
+            "If they asked to create a GitHub repository named X (with a README/summary), set "
+            "create_repo_when_done=true and repo_name=X — do NOT set publish_when_done (that "
+            "pushes into the existing Pages site). If they asked to publish a site to GitHub "
+            "Pages, set publish_when_done=true instead."
         ),
         "input_schema": {
             "type": "object",
@@ -227,16 +227,32 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": (
                         "Clear build brief for the worker (what to build, key pages/features, "
-                        "and any owner constraints). Reconstruct from messy ASR if needed."
+                        "README/summary content, and any owner constraints). Reconstruct from "
+                        "messy ASR if needed. For news/summary repos, include the factual "
+                        "points in the specification so the README can carry them."
                     ),
                 },
                 "instructions": {"type": "string"},
                 "publish_when_done": {
                     "type": "boolean",
                     "description": (
-                        "True when the owner asked to publish this build to GitHub Pages "
-                        "(e.g. 'build and publish', 'put it on my Pages'). The session will "
-                        "publish on completion and announce the URL."
+                        "True when the owner asked to publish this build to the existing "
+                        "GitHub Pages site (e.g. 'put it on my Pages'). Not for new repos."
+                    ),
+                },
+                "create_repo_when_done": {
+                    "type": "boolean",
+                    "description": (
+                        "True when the owner asked to create a separate GitHub repository "
+                        "(e.g. 'create a GitHub repository named Agriculture Learning Weekly'). "
+                        "On completion the session creates that repo and pushes README.md."
+                    ),
+                },
+                "repo_name": {
+                    "type": "string",
+                    "description": (
+                        "Display or slug name for the new repository when create_repo_when_done "
+                        "is true (e.g. 'Agriculture Learning Weekly')."
                     ),
                 },
             },
@@ -318,10 +334,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "publish_site",
         "description": (
-            "Publish a site to the owner's GitHub Pages docs root. "
+            "Publish a site to the owner's existing GitHub Pages docs root (not a new repo). "
             "source_dir is optional — omit it to auto-use the matching completed job workspace. "
             "Requires confirm=true after owner approval. Never publish secrets. "
-            "Do not ask the owner for a folder path when a completed job workspace exists."
+            "Do not ask the owner for a folder path when a completed job workspace exists. "
+            "Do not use this when the owner asked to create a new GitHub repository — use "
+            "publish_repo or jobs_submit with create_repo_when_done instead."
         ),
         "input_schema": {
             "type": "object",
@@ -348,6 +366,38 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "Optional text that should appear on the live Pages URL",
                 },
             },
+        },
+    },
+    {
+        "name": "publish_repo",
+        "description": (
+            "Create a NEW GitHub repository under the owner's account and push README.md. "
+            "Use when the owner wants a separate repo (not the existing Pages site). "
+            "Prefer jobs_submit with create_repo_when_done for build+create flows; use this "
+            "directly when README markdown is already ready. Requires confirm=true."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Repository name or title (e.g. Agriculture Learning Weekly)",
+                },
+                "readme": {
+                    "type": "string",
+                    "description": "Full README.md markdown content to commit",
+                },
+                "description": {"type": "string"},
+                "job_id": {
+                    "type": "string",
+                    "description": "Optional completed job — README/name can be taken from it",
+                },
+                "confirm": {
+                    "type": "boolean",
+                    "description": "Must be true to create the repository",
+                },
+            },
+            "required": ["confirm"],
         },
     },
     {
@@ -380,6 +430,7 @@ _NAME_TO_MCP = {
     "jobs_result": "jobs.result",
     "publish_validate": "publish.validate",
     "publish_site": "publish.site",
+    "publish_repo": "publish.repo",
     "publish_status": "publish.status",
 }
 
