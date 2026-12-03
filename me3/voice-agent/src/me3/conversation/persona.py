@@ -13,7 +13,44 @@ from zoneinfo import ZoneInfo
 from me3.profile.owner import format_owner_for_prompt, format_publication_for_prompt
 
 # Deck §2 — keep in sync with docs/PROMPT_v1.md
-PROMPT_VERSION = "v1.3"
+PROMPT_VERSION = "v1.4"
+
+
+def format_document_set_for_prompt(document_set: dict[str, Any] | None) -> str:
+    """Document-first rules when the owner has loaded a reference set (MEX4).
+
+    The set is described by size, formats, and top-level folders only. At check-day scale
+    (thousands of files) a file list is noise, and file names must never be spoken.
+    """
+    if not document_set:
+        return ""
+    formats = document_set.get("formats") or {}
+    kinds = ", ".join(f"{n} {fmt}" for fmt, n in sorted(formats.items(), key=lambda kv: -kv[1])[:8]) or "mixed files"
+    folders = ", ".join((document_set.get("folders") or [])[:15])
+    topics = f" Top-level folders: {folders}." if folders else ""
+    indexing = ""
+    if document_set.get("status") == "indexing":
+        indexing = (
+            f" Indexing is still running ({document_set.get('file_count', 0)} of "
+            f"{document_set.get('expected_files', 0)} files done), so a search can miss material that "
+            "is not indexed yet; if nothing is found, say indexing is still in progress."
+        )
+    return (
+        f"Reference documents: the owner loaded a document set of {document_set.get('file_count', 0)} "
+        f"files ({kinds}).{topics}{indexing} Questions can be about anything the documents cover, "
+        "in any industry or subject. For every question that is not about timers, notes, jobs, "
+        "publishing, or the clock, call doc_search first and answer from the returned passages. "
+        "Search with the words a document would use, not only the owner's wording: when a search "
+        "misses, search again with synonyms, the formal or technical term, or related names, and "
+        "use alternate_queries to try several phrasings at once. Copy names, codes, figures, and "
+        "dates exactly as the passage states them; for a calculation, read the figures from the "
+        "passages and do the arithmetic. An answer may need several passages or documents, or a "
+        "document plus web_search for something outside them (a current figure, a general fact); "
+        "combine them and say which part came from your documents and which from the web. Never "
+        "say file names, paths, sheet names, or page or slide numbers aloud; just give the answer. "
+        "If neither the documents nor the web give the answer, say so plainly. Never answer from "
+        "training memory. Use doc_read only when a passage is cut off or a whole table is needed.\n"
+    )
 
 
 def build_system_prompt(
@@ -25,6 +62,7 @@ def build_system_prompt(
     delegation_provider: str | None = None,
     publication_provider: str | None = None,
     publication_target: dict[str, Any] | None = None,
+    document_set: dict[str, Any] | None = None,
 ) -> str:
     try:
         now = datetime.now(ZoneInfo(timezone))
@@ -93,20 +131,28 @@ def build_system_prompt(
         "is running — do not claim a full custom design. If ASR is messy but intent "
         "is clearly a build/proceed request, still call jobs_submit using the best "
         "reconstruction of their request.\n"
-        "Publishing: if the owner asks to build AND publish in one request, call "
-        "jobs_submit with publish_when_done=true and tell them you will publish when "
-        "the build finishes — the session announces the Pages link automatically; do "
-        "not invent a URL early. When they ask to publish an already-completed job, "
-        "call jobs_status/jobs_result first. Only publish if the job is completed and "
-        "has a real index.html workspace — if status is completed but there is no "
-        "page/files, say the build has no site yet and offer to resubmit; do not give "
-        "the old Pages URL as if this job is live. When ready, call publish_validate "
-        "then publish_site with a hint naming the page (e.g. Filipino American workers) "
-        "so the wrong older site is not selected. Omit source_dir. Never ask for a "
-        "local folder path. On confirm/yes/go ahead after a publish preview, call "
-        "publish_site with confirm=true. Only share the Pages URL after publish_site "
-        "returns ok for this job. If publish says no workspace matched the hint, say "
-        "so — do not publish an unrelated page.\n"
+        "New GitHub repositories: if the owner asks to create a GitHub repository named "
+        "X (with a README, summary, weekly notes, or a viewable site), call jobs_submit "
+        "with create_repo_when_done=true and repo_name=X. Put the factual summary content "
+        "in the specification so both README.md and a simple index.html UI can carry it. "
+        "Do NOT set publish_when_done for that request — that would push into the existing "
+        "course Pages project. The session creates a separate repo, enables Pages on it "
+        "when possible, and announces the repo URL plus the site URL. Be honest if OpenCode "
+        "was offline/auth-failed: files still get created from the brief, but it is not a "
+        "full custom OpenCode build.\n"
+        "Publishing to existing Pages: if the owner asks to build AND publish a site to "
+        "GitHub Pages in one request, call jobs_submit with publish_when_done=true — the "
+        "session announces the Pages link automatically; do not invent a URL early. Never "
+        "auto-claim Pages publish for a mock/OpenCode-offline stub. When they ask to "
+        "publish an already-completed job, call jobs_status/jobs_result first. Only "
+        "publish_site if the job is completed with a real index.html — if there is no "
+        "page/files, say so and offer to resubmit; do not give the old Pages URL as if "
+        "this job is live. When ready, call publish_validate then publish_site with a "
+        "hint naming the page. Omit source_dir. Never ask for a local folder path. On "
+        "confirm/yes/go ahead after a publish preview, call publish_site with "
+        "confirm=true. Only share the Pages URL after publish_site returns ok for this "
+        "job. If publish says no workspace matched the hint, say so — do not publish an "
+        "unrelated page.\n"
         "Chat turns reset when the process restarts. Timers, notes, and coding jobs "
         "are cleared each time the session is turned ON; the owner profile and "
         "publication history persist. If asked about prior jobs or finished work in "
@@ -119,6 +165,7 @@ def build_system_prompt(
         "Never publish secrets; require explicit owner confirmation before publishing.\n"
         f"{format_owner_for_prompt(owner_profile)}\n"
         f"{format_publication_for_prompt(publication_target)}\n"
+        f"{format_document_set_for_prompt(document_set)}"
         f"{backends}"
         f"Runtime clock: {stamp} (timezone={timezone}, locale={locale}). "
         "Use this for 'today/now'; do not invent dates from training knowledge. "

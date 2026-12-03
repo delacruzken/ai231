@@ -35,7 +35,8 @@ pytest
 python -m me3.delegation.sample_bank
 python -m me3.publication.sample_bank
 # optional live worker:
-# opencode serve --port 4096
+# Match .env OPENCODE_PASSWORD / OPENCODE_SERVER_PASSWORD (v2 always requires auth):
+# OPENCODE_PASSWORD='your-long-secret' opencode serve --port 4096
 python -m me3.app.main --serve
 ```
 

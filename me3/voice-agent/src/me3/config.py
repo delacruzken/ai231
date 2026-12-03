@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,26 @@ import yaml
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ROOT = Path(__file__).resolve().parents[2]
+logger = logging.getLogger("me3.config")
+
+
+def _detect_root() -> Path:
+    """Project root: source tree, ME3_ROOT, or cwd — not site-packages after a plain pip install."""
+    here = Path(__file__).resolve()
+    # Editable / source: <root>/src/me3/config.py
+    if here.parents[1].name == "src":
+        return here.parents[2]
+    env = (os.environ.get("ME3_ROOT") or "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    cwd = Path.cwd().resolve()
+    if (cwd / "config" / "settings.yaml").is_file() or (cwd / "config" / "settings.example.yaml").is_file():
+        return cwd
+    # Installed wheel with no ME3_ROOT: still prefer cwd for data/models paths.
+    return cwd
+
+
+ROOT = _detect_root()
 DEFAULT_SETTINGS_PATH = ROOT / "config" / "settings.example.yaml"
 
 
@@ -60,7 +80,9 @@ class SessionConfig(BaseModel):
     barge_in_confirm_ms: int = 550
     barge_in_hangover_ms: int = 200
     # After soft-pause, allow this much quiet before abandoning (Pi/M1A dips).
-    barge_in_abandon_ms: int = 400
+    barge_in_abandon_ms: int = 500
+    # After an abandoned soft-pause, ignore new barge energy briefly (echo thrash).
+    barge_in_cooldown_ms: int = 1000
     # Mic RMS must exceed echo EMA * ratio (and absolute floor) to count as barge.
     barge_in_energy_ratio: float = 2.5
     barge_in_energy_floor: float = 0.025
@@ -82,6 +104,8 @@ class ModelsConfig(BaseModel):
     tts: str = "en_US-lessac-medium"
     vad: str = "silero-vad"
     llm: str = "claude-haiku-4-5"
+    # OpenCode serve default (provider/model). Used when ME3 starts a coding job.
+    opencode: str = "anthropic/claude-haiku-4-5"
     asr_threads: int = 2
     tts_threads: int = 1
     vad_threads: int = 1
@@ -135,6 +159,43 @@ class PendingConfig(BaseModel):
     opencode_server: bool = True
 
 
+class DocumentsConfig(BaseModel):
+    """MEX4 document set limits. Zip ingest is untrusted input: every cap is enforced."""
+
+    # Sized for a check-day zip of about 1 GB of mixed documents.
+    max_upload_mb: int = 3072
+    max_members: int = 50000
+    max_member_mb: int = 200
+    max_uncompressed_mb: int = 8192
+    max_compression_ratio: int = 200
+    max_chunks: int = 1_500_000
+    chunk_chars: int = 900
+    search_results: int = 5
+    # Parallel extraction: worker processes (0 = cpu count - 1, at least 1). Sets with fewer
+    # members than parallel_min_members are extracted inline (process start costs ~1 s).
+    workers: int = 0
+    parallel_min_members: int = 40
+    max_file_seconds: float = 90.0
+    max_file_chars: int = 40_000_000
+    # Zips placed here can be loaded with POST /api/documents/import (no upload needed).
+    import_dir: str = "workspaces/documents/incoming"
+    # Images / figures: OCR sparse PDF pages + OOXML media; captions via vision when configured.
+    # Backends are optional — without rapidocr/tesseract/anthropic/pypdfium2, text-only extract remains.
+    media_enabled: bool = True
+    media_ocr: bool = True
+    media_caption: bool = True
+    # Prefer Anthropic vision for figure/OCR ingest (local rapidocr/tesseract remain optional).
+    media_ocr_backend: str = "anthropic"  # anthropic | auto | rapidocr | tesseract | off
+    media_caption_backend: str = "anthropic"  # anthropic | auto | off
+    media_min_page_chars: int = 40
+    media_max_images_per_file: int = 40
+    # Keep vision uploads small: large PNGs dominate Anthropic latency/cost.
+    media_max_image_bytes: int = 1_200_000
+    media_max_side_px: int = 1024
+    # Parallel Anthropic/local vision calls within one file (1 = sequential).
+    media_vision_concurrency: int = 3
+
+
 class AppConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)
@@ -144,6 +205,7 @@ class AppConfig(BaseModel):
     ui: UiConfig = Field(default_factory=UiConfig)
     mcp: McpConfig = Field(default_factory=McpConfig)
     pending: PendingConfig = Field(default_factory=PendingConfig)
+    documents: DocumentsConfig = Field(default_factory=DocumentsConfig)
 
 
 class EnvSecrets(BaseSettings):
@@ -169,7 +231,13 @@ class EnvSecrets(BaseSettings):
     opencode_url: str = "http://127.0.0.1:4096"
     opencode_server_username: str = "opencode"
     opencode_server_password: str = ""
+    # Alias for OpenCode v2 (`OPENCODE_PASSWORD`); prefer this when set.
+    opencode_password: str = ""
     opencode_force_mock: bool = False
+
+    def resolved_opencode_password(self) -> str:
+        """Password for Basic auth (username is always ``opencode`` on v2)."""
+        return (self.opencode_password or self.opencode_server_password or "").strip()
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -185,15 +253,32 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 def settings_path() -> Path:
     override = os.environ.get("ME3_SETTINGS")
     if override:
-        return Path(override)
+        return Path(override).expanduser().resolve()
     local = ROOT / "config" / "settings.yaml"
     if local.is_file():
         return local
+    example = ROOT / "config" / "settings.example.yaml"
+    if example.is_file():
+        return example
+    # Last try: repo-relative from cwd even if ROOT was set oddly.
+    for candidate in (
+        Path.cwd() / "config" / "settings.yaml",
+        Path.cwd() / "config" / "settings.example.yaml",
+    ):
+        if candidate.is_file():
+            return candidate
     return DEFAULT_SETTINGS_PATH
 
 
 def load_config(path: Path | None = None) -> AppConfig:
     cfg_path = path or settings_path()
+    if not cfg_path.is_file():
+        logger.warning(
+            "settings file not found at %s — using defaults "
+            "(run from the voice-agent repo, or set ME3_SETTINGS / ME3_ROOT; prefer pip install -e .)",
+            cfg_path,
+        )
+        return AppConfig()
     return AppConfig.model_validate(_load_yaml(cfg_path))
 
 

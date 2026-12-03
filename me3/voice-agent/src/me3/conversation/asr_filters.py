@@ -15,6 +15,16 @@ _ASR_GHOST = re.compile(
     re.IGNORECASE,
 )
 
+# Short phrases that are real barge intents (keep these; reject other ≤2-word scraps).
+_BARGE_OK_SHORT = re.compile(
+    r"^(?:"
+    r"stop|wait|cancel|quiet|enough|pause|"
+    r"hold\s+on|hang\s+on|never\s*mind|shut\s+up|"
+    r"one\s+sec(?:ond)?|give\s+me\s+a\s+(?:sec|second|minute)"
+    r")[\s\.\!\,]*$",
+    re.IGNORECASE,
+)
+
 
 def is_asr_ghost(text: str) -> bool:
     """True for stray one-word (or filler) transcripts that should not start a turn."""
@@ -26,5 +36,21 @@ def is_asr_ghost(text: str) -> bool:
     # Extremely short non-question fragments with no substance.
     words = re.findall(r"[A-Za-z0-9']+", t)
     if len(words) == 1 and len(words[0]) <= 3 and not t.endswith("?"):
+        return True
+    return False
+
+
+def is_weak_barge_interrupt(text: str) -> bool:
+    """True for echo/noise scraps that must not cancel TTS (e.g. 'one moment', 'At it')."""
+    t = (text or "").strip()
+    if not t or is_asr_ghost(t):
+        return True
+    if _BARGE_OK_SHORT.match(t):
+        return False
+    words = re.findall(r"[A-Za-z0-9']+", t)
+    # Real interrupts are usually a short command or a full thought / question.
+    if t.endswith("?"):
+        return False
+    if len(words) < 3:
         return True
     return False

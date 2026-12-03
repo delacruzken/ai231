@@ -22,6 +22,12 @@ dependencies = [
 dev = [
   "pytest>=8.0",
 ]
+documents-media = [
+  # PDF page render for sparse/scanned pages; Pillow already comes via speech stack.
+  "pypdfium2>=4.30.0",
+  # Default media OCR/captions use Anthropic vision (ANTHROPIC_API_KEY). Local OCR is
+  # optional: rapidocr-onnxruntime (Python <3.13) or system tesseract + pytesseract.
+]
 speech = [
   # Pins verified during Phase 1 install; bump only with a patch note.
   "sherpa-onnx==2.0.1",

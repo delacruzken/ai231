@@ -15,6 +15,7 @@ from me3.config import ROOT, load_secrets, resolve_path
 from me3.mcp.common import ErrorKind, RequestMeta, ToolError, ToolResult
 from me3.publication.github import GitHubPublisher
 from me3.publication.mock import MockPublisher
+from me3.publication.repo_name import extract_repo_name, slugify_repo_name
 from me3.publication.sanitize import validate_source
 
 logger = logging.getLogger("me3.publication.service")
@@ -164,6 +165,16 @@ class PublicationService:
                 job_id=kwargs.get("job_id"),
                 hint=kwargs.get("hint") or kwargs.get("query") or "",
             )
+        if tool == "publish.repo":
+            return self.create_repository(
+                name=kwargs.get("name") or kwargs.get("repo") or kwargs.get("repository") or "",
+                readme=kwargs.get("readme") or kwargs.get("content") or kwargs.get("body") or "",
+                description=kwargs.get("description") or "",
+                private=bool(kwargs.get("private", False)),
+                confirm=bool(kwargs.get("confirm", False)),
+                job_id=kwargs.get("job_id"),
+                idempotency_key=meta.idempotency_key,
+            )
         raise ValueError(f"unsupported tool: {tool}")
 
     def _resolve_source_dir(
@@ -205,6 +216,111 @@ class PublicationService:
             hint,
         )
         return chosen["workspace_path"]
+
+    def create_repository(
+        self,
+        *,
+        name: str,
+        readme: str,
+        description: str = "",
+        private: bool = False,
+        confirm: bool = False,
+        job_id: str | None = None,
+        idempotency_key: str | None = None,
+        enable_pages: bool = True,
+    ) -> dict[str, Any]:
+        """Create a new GitHub repository with README (+ site UI) and optional Pages."""
+        display = (name or "").strip()
+        readme_text = (readme or "").strip()
+        site_files: dict[str, str] = {}
+        workspace: Path | None = None
+        if job_id:
+            from me3.state.db import connect, database_path
+
+            try:
+                conn = connect(database_path())
+                row = conn.execute(
+                    "SELECT specification, workspace_path, budget_json FROM jobs WHERE id = ?",
+                    (job_id,),
+                ).fetchone()
+            except Exception:
+                row = None
+            else:
+                conn.close()
+            if row:
+                spec = str(row["specification"] or "")
+                budget = {}
+                try:
+                    import json
+
+                    budget = json.loads(row["budget_json"] or "{}")
+                except Exception:
+                    budget = {}
+                if not display:
+                    display = (
+                        str(budget.get("repo_name") or "").strip()
+                        or extract_repo_name(spec)
+                        or "me3-repo"
+                    )
+                ws = Path(str(row["workspace_path"] or "")).expanduser()
+                if ws.is_dir():
+                    workspace = ws
+                    site_files = _site_files_from_workspace(ws)
+                if not readme_text:
+                    if "README.md" in site_files:
+                        readme_text = site_files["README.md"]
+                    else:
+                        readme_text = f"# {display}\n\n{spec.strip()}\n"
+
+        if not display:
+            raise ValueError("repository name is required")
+        if not readme_text.strip():
+            raise ValueError("readme content is required")
+        if not confirm:
+            raise RuntimeError(
+                "Creating a repository needs confirmation. "
+                "Re-call publish.repo with confirm=true after the owner agrees."
+            )
+        if idempotency_key:
+            existing = self._get_by_message_key(idempotency_key)
+            if existing:
+                return {"publication": existing, "idempotent_replay": True, "provider": self.provider}
+
+        site_files.setdefault("README.md", readme_text)
+        result = self.backend.create_repository_with_readme(
+            display,
+            readme=readme_text,
+            description=description or f"Created by ME3 for {slugify_repo_name(display)}",
+            private=private,
+            confirm=True,
+            files=site_files,
+            enable_pages=enable_pages and not private,
+        )
+        pub_id = uuid4().hex
+        now = datetime.now(timezone.utc).isoformat()
+        pages_url = result.get("pages_url") or ""
+        row = {
+            "id": pub_id,
+            "provider": self.provider,
+            "source_dir": str(workspace or ""),
+            "commit_sha": result.get("commit_sha"),
+            "pages_url": pages_url or result.get("html_url"),
+            "status": "repo_created",
+            "file_count": int(result.get("file_count") or len(site_files) or 1),
+            "message": f"create repo {result.get('repo')}",
+            "meta_json": _json(
+                {
+                    "action": "create_repository",
+                    "repo": result,
+                    "idempotency_key": idempotency_key,
+                    "job_id": job_id,
+                    "files": result.get("files") or sorted(site_files.keys()),
+                }
+            ),
+            "created_at": now,
+        }
+        self._insert(row)
+        return {"publication": row, "repository": result, "provider": self.provider}
 
     def publish_site(
         self,
@@ -396,6 +512,35 @@ def _completed_job_workspaces(
         return []
     finally:
         conn.close()
+
+
+_SITE_ROOT_FILES = (
+    "README.md",
+    "index.html",
+    "styles.css",
+    "style.css",
+    "main.css",
+    "app.js",
+    "main.js",
+)
+
+
+def _site_files_from_workspace(ws: Path) -> dict[str, str]:
+    """Collect root-level site/README files from a job workspace."""
+    out: dict[str, str] = {}
+    for name in _SITE_ROOT_FILES:
+        path = ws / name
+        if path.is_file() and path.stat().st_size <= 1_500_000:
+            out[name] = path.read_text(encoding="utf-8", errors="replace")
+    # Prefer a docs/index.html fallback if root has no index.
+    if "index.html" not in out:
+        nested = ws / "docs" / "index.html"
+        if nested.is_file() and nested.stat().st_size <= 1_500_000:
+            out["index.html"] = nested.read_text(encoding="utf-8", errors="replace")
+            css = ws / "docs" / "styles.css"
+            if css.is_file() and "styles.css" not in out:
+                out["styles.css"] = css.read_text(encoding="utf-8", errors="replace")
+    return out
 
 
 def _json(obj: Any) -> str:

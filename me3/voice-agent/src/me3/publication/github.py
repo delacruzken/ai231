@@ -195,6 +195,253 @@ class GitHubPublisher:
             "rejects_skipped": [r for r in rejects if r.startswith("skip") or r.startswith("disallowed")],
         }
 
+    def create_repository_with_readme(
+        self,
+        name: str,
+        *,
+        readme: str,
+        description: str = "",
+        private: bool = False,
+        confirm: bool = False,
+        files: dict[str, str] | None = None,
+        enable_pages: bool = True,
+    ) -> dict[str, Any]:
+        """Create a new repo and commit README (+ optional site files) at the root."""
+        if not confirm:
+            raise RuntimeError("confirm=true is required to create a GitHub repository")
+        from me3.publication.repo_name import slugify_repo_name
+
+        repo = slugify_repo_name(name)
+        if not repo:
+            raise ValueError("repository name is required")
+        body: dict[str, Any] = {
+            "name": repo,
+            "description": (description or "").strip()[:350],
+            "private": bool(private),
+            "auto_init": False,
+            "has_issues": True,
+            "has_projects": False,
+            "has_wiki": False,
+            "homepage": "",
+        }
+        # Prefer user namespace; fall back to org create if that fails with 404.
+        # If the name already exists (e.g. a prior empty failed seed), reuse it.
+        try:
+            meta = self._request("POST", "/user/repos", body=body)
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "404" in msg or "403" in msg:
+                try:
+                    meta = self._request("POST", f"/orgs/{self.owner}/repos", body=body)
+                except RuntimeError as org_exc:
+                    meta = self._reuse_or_raise(repo, org_exc)
+            else:
+                meta = self._reuse_or_raise(repo, exc)
+        owner = str(meta.get("owner", {}).get("login") or self.owner)
+        repo_name = str(meta.get("name") or repo)
+        html_url = str(meta.get("html_url") or f"https://github.com/{owner}/{repo_name}")
+
+        payload: dict[str, bytes] = {}
+        for rel, text in (files or {}).items():
+            path = (rel or "").strip().lstrip("/")
+            if not path or ".." in path.split("/"):
+                continue
+            payload[path] = (text if isinstance(text, str) else str(text)).encode("utf-8")
+        readme_bytes = (readme or "").encode("utf-8")
+        if not readme_bytes.strip():
+            readme_bytes = f"# {repo_name}\n\nCreated by ME3.\n".encode("utf-8")
+        payload.setdefault("README.md", readme_bytes)
+
+        commit = self._commit_files_empty_repo(owner, repo_name, payload, message=f"Initial site for {repo_name}")
+        pages_url = None
+        pages_status = None
+        if enable_pages and not private:
+            pages_url, pages_status = self._enable_pages(owner, repo_name)
+            if pages_url:
+                try:
+                    self._request(
+                        "PATCH",
+                        f"/repos/{owner}/{repo_name}",
+                        body={"homepage": pages_url},
+                    )
+                except Exception:
+                    logger.debug("could not set homepage", exc_info=True)
+
+        return {
+            "provider": self.provider,
+            "action": "create_repository",
+            "owner": owner,
+            "repo": repo_name,
+            "html_url": html_url,
+            "clone_url": meta.get("clone_url") or f"https://github.com/{owner}/{repo_name}.git",
+            "readme_url": f"https://github.com/{owner}/{repo_name}/blob/{self.branch}/README.md",
+            "files": sorted(payload.keys()),
+            "file_count": len(payload),
+            "commit_sha": commit.get("sha"),
+            "commit_url": commit.get("html_url")
+            or f"https://github.com/{owner}/{repo_name}/commit/{commit.get('sha')}",
+            "branch": self.branch,
+            "pages_url": pages_url,
+            "pages_status": pages_status,
+        }
+
+    def _reuse_or_raise(self, repo: str, exc: RuntimeError) -> dict[str, Any]:
+        """Reuse an existing empty/failed repo when create returns name-already-exists."""
+        msg = str(exc).lower()
+        if "422" not in str(exc) and "already exists" not in msg and "name already" not in msg:
+            raise exc
+        meta = self._request("GET", f"/repos/{self.owner}/{repo}")
+        try:
+            self._request("GET", f"/repos/{self.owner}/{repo}/git/ref/heads/{self.branch}")
+        except RuntimeError as probe:
+            # 404/409 — no branch yet (empty). Safe to seed.
+            logger.info("reusing existing empty GitHub repo %s/%s (%s)", self.owner, repo, probe)
+            return meta
+        # Branch exists: still allow reseeding/updating via Contents + Git Data.
+        logger.info("reusing existing GitHub repo %s/%s (will update files)", self.owner, repo)
+        return meta
+
+    def _commit_files_empty_repo(
+        self,
+        owner: str,
+        repo: str,
+        files: dict[str, bytes],
+        *,
+        message: str,
+    ) -> dict[str, Any]:
+        """Seed an empty repo, then commit remaining files.
+
+        GitHub returns HTTP 409 ("Git Repository is empty") for Git Data API
+        writes (blobs/trees/commits) until the repo has at least one commit.
+        The Contents API can create that first commit; afterward Git Data works.
+        """
+        if not files:
+            raise RuntimeError("nothing to commit into new repository")
+
+        # Prefer README as the seed file so the first Contents commit looks right.
+        paths = sorted(files.keys())
+        seed_path = "README.md" if "README.md" in files else paths[0]
+        seed_content = files[seed_path]
+        seed = self._put_contents(
+            owner,
+            repo,
+            seed_path,
+            seed_content,
+            message=message if len(files) == 1 else f"{message} (seed)",
+        )
+        remaining = {p: c for p, c in files.items() if p != seed_path}
+        if not remaining:
+            commit_sha = (seed.get("commit") or {}).get("sha") or seed.get("sha")
+            return {
+                "sha": commit_sha,
+                "html_url": (seed.get("commit") or {}).get("html_url"),
+            }
+
+        # Brief retries: brand-new repos sometimes lag before refs are readable.
+        head_sha = None
+        last_err: Exception | None = None
+        for attempt in range(6):
+            try:
+                ref = self._request("GET", f"/repos/{owner}/{repo}/git/ref/heads/{self.branch}")
+                head_sha = ref["object"]["sha"]
+                break
+            except Exception as exc:
+                last_err = exc
+                time.sleep(0.4 * (attempt + 1))
+        if not head_sha:
+            raise RuntimeError(
+                f"seeded {owner}/{repo} but could not read branch {self.branch}: {last_err}"
+            ) from last_err
+
+        commit_meta = self._request("GET", f"/repos/{owner}/{repo}/git/commits/{head_sha}")
+        base_tree = commit_meta["tree"]["sha"]
+        tree_items: list[dict[str, Any]] = []
+        for path, content in sorted(remaining.items()):
+            blob = self._request(
+                "POST",
+                f"/repos/{owner}/{repo}/git/blobs",
+                body={
+                    "content": base64.b64encode(content).decode("ascii"),
+                    "encoding": "base64",
+                },
+            )
+            tree_items.append(
+                {"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]}
+            )
+        tree = self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/git/trees",
+            body={"base_tree": base_tree, "tree": tree_items},
+        )
+        commit = self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/git/commits",
+            body={
+                "message": message,
+                "tree": tree["sha"],
+                "parents": [head_sha],
+            },
+        )
+        self._request(
+            "PATCH",
+            f"/repos/{owner}/{repo}/git/refs/heads/{self.branch}",
+            body={"sha": commit["sha"]},
+        )
+        return commit if isinstance(commit, dict) else {"sha": None}
+
+    def _put_contents(
+        self,
+        owner: str,
+        repo: str,
+        path: str,
+        content: bytes,
+        *,
+        message: str,
+        sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or update one file via Contents API (works on empty repos)."""
+        rel = path.lstrip("/")
+        body: dict[str, Any] = {
+            "message": message,
+            "content": base64.b64encode(content).decode("ascii"),
+            "branch": self.branch,
+        }
+        if sha:
+            body["sha"] = sha
+        try:
+            return self._request("PUT", f"/repos/{owner}/{repo}/contents/{rel}", body=body)
+        except RuntimeError as exc:
+            # File already exists from a prior partial publish — fetch sha and overwrite.
+            if sha or ("422" not in str(exc) and "409" not in str(exc)):
+                raise
+            existing = self._request("GET", f"/repos/{owner}/{repo}/contents/{rel}?ref={self.branch}")
+            file_sha = existing.get("sha") if isinstance(existing, dict) else None
+            if not file_sha:
+                raise
+            body["sha"] = file_sha
+            return self._request("PUT", f"/repos/{owner}/{repo}/contents/{rel}", body=body)
+
+    def _enable_pages(self, owner: str, repo: str) -> tuple[str | None, str | None]:
+        """Turn on GitHub Pages from the default branch root. Returns (url, status)."""
+        url = f"https://{owner}.github.io/{repo}"
+        try:
+            info = self._request(
+                "POST",
+                f"/repos/{owner}/{repo}/pages",
+                body={"build_type": "legacy", "source": {"branch": self.branch, "path": "/"}},
+            )
+            return (info.get("html_url") or url), (info.get("status") or "building")
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "409" in msg or "already exists" in msg.lower():
+                try:
+                    info = self._request("GET", f"/repos/{owner}/{repo}/pages")
+                    return (info.get("html_url") or url), (info.get("status") or "existing")
+                except Exception:
+                    return url, "existing"
+            logger.warning("enable pages failed for %s/%s: %s", owner, repo, msg[:200])
+            return None, f"failed: {msg[:120]}"
+
     def validate_pages(
         self,
         *,

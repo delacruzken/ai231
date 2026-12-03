@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from me3.config import load_config, load_secrets, resolve_path
 from me3.delegation.mock_worker import MockWorker
-from me3.delegation.opencode import OpenCodeClient
+from me3.delegation.opencode import DEFAULT_OPENCODE_MODEL, OpenCodeClient
 from me3.delegation.registry import JobRegistry
 from me3.mcp.common import ErrorKind, RequestMeta, ToolError, ToolResult
 
@@ -46,14 +46,37 @@ class DelegationService:
         self._poll_thread: threading.Thread | None = None
 
         self.opencode_url = (getattr(secrets, "opencode_url", None) or "").strip() or "http://127.0.0.1:4096"
+        oc_password = ""
+        if hasattr(secrets, "resolved_opencode_password"):
+            oc_password = secrets.resolved_opencode_password()
+        else:
+            oc_password = (
+                getattr(secrets, "opencode_password", None)
+                or getattr(secrets, "opencode_server_password", None)
+                or ""
+            )
         self.opencode = OpenCodeClient(
             self.opencode_url,
-            username=getattr(secrets, "opencode_server_username", None) or "opencode",
-            password=getattr(secrets, "opencode_server_password", None) or "",
+            # OpenCode v2 hardcodes Basic username to "opencode".
+            username="opencode",
+            password=(oc_password or "").strip(),
+        )
+        self.opencode_model = (
+            (getattr(cfg.models, "opencode", None) or "").strip() or DEFAULT_OPENCODE_MODEL
         )
         health = self.opencode.health()
         use_mock = force_mock if force_mock is not None else not health.get("healthy")
         self.provider = "mock" if use_mock else "opencode"
+        if use_mock and not force_mock:
+            err = str(health.get("error") or "")
+            if "401" in err or "Unauthorized" in err:
+                logger.warning(
+                    "OpenCode is reachable but auth failed (401). "
+                    "Start it with a fixed password that matches .env, e.g. "
+                    "OPENCODE_PASSWORD='…' opencode serve --port 4096 "
+                    "(and set the same value as OPENCODE_PASSWORD / OPENCODE_SERVER_PASSWORD). "
+                    "Falling back to MockWorker."
+                )
         self.mock = MockWorker(
             self.registry,
             workspaces_dir=self.workspaces_dir,
@@ -143,6 +166,12 @@ class DelegationService:
                     or kwargs.get("publish")
                     or kwargs.get("auto_publish")
                 ),
+                create_repo_when_done=bool(
+                    kwargs.get("create_repo_when_done")
+                    or kwargs.get("create_repo")
+                    or kwargs.get("new_repository")
+                ),
+                repo_name=(kwargs.get("repo_name") or kwargs.get("repository_name") or None),
             )
         if tool == "jobs.status":
             job_id = kwargs.get("job_id") or kwargs.get("id")
@@ -233,7 +262,11 @@ class DelegationService:
         idempotency_key: str | None = None,
         model: str | None = None,
         publish_when_done: bool = False,
+        create_repo_when_done: bool = False,
+        repo_name: str | None = None,
     ) -> dict[str, Any]:
+        from me3.publication.repo_name import extract_repo_name, wants_create_repo
+
         spec = (specification or "").strip()
         if not spec:
             raise ValueError("specification is required")
@@ -243,14 +276,20 @@ class DelegationService:
                 return {"job": existing, "idempotent_replay": True, "provider": self.provider}
 
         budget: dict[str, Any] = {}
-        if publish_when_done:
+        if publish_when_done and not create_repo_when_done and not wants_create_repo(spec):
             budget["publish_when_done"] = True
+        if create_repo_when_done or wants_create_repo(spec):
+            budget["create_repo_when_done"] = True
+            budget.pop("publish_when_done", None)
+            name = (repo_name or extract_repo_name(spec) or "").strip()
+            if name:
+                budget["repo_name"] = name
 
         job = self.registry.create(
             specification=spec,
             instructions=instructions,
             idempotency_key=idempotency_key,
-            model=model,
+            model=(model or "").strip() or (self.opencode_model if self.provider == "opencode" else None),
             harness=self.provider,
             workspace_path=str(self.workspaces_dir),
             budget=budget or None,
@@ -302,19 +341,32 @@ class DelegationService:
 
     def _start_opencode_job(self, job: dict[str, Any]) -> None:
         try:
-            session = self.opencode.create_session(title=f"ME3 {job['id'][:8]}")
+            ws = self.workspaces_dir / job["id"]
+            ws.mkdir(parents=True, exist_ok=True)
+            # Seed a tiny marker so the directory is a usable project root for OpenCode.
+            marker = ws / ".me3_workspace"
+            if not marker.is_file():
+                marker.write_text(f"ME3 job {job['id']}\n", encoding="utf-8")
+            session = self.opencode.create_session(
+                title=f"ME3 {job['id'][:8]}",
+                directory=str(ws.resolve()),
+            )
             session_id = session.get("id") or session.get("sessionID") or ""
             if not session_id:
                 raise RuntimeError(f"OpenCode session create returned no id: {session}")
             self._session_by_job[job["id"]] = session_id
-            ws = self.workspaces_dir / job["id"]
-            ws.mkdir(parents=True, exist_ok=True)
+            model = (job.get("model") or self.opencode_model or DEFAULT_OPENCODE_MODEL).strip()
+            if not self.opencode.set_model(session_id, model):
+                raise RuntimeError(f"OpenCode refused model {model!r} (is Anthropic connected?)")
             prompt = (
                 f"ME3 delegated job {job['id']}.\n"
                 f"Specification:\n{job['specification']}\n"
                 f"Instructions:\n{job.get('instructions') or 'Complete the request in the workspace.'}\n"
-                f"CRITICAL: Write all deliverables under this exact directory only:\n{ws}\n"
-                "You MUST create index.html in that directory (plus CSS/JS as needed). "
+                f"CRITICAL: Your working directory is already this folder:\n{ws}\n"
+                "Write ALL deliverables here only (do not search the home directory). "
+                "Create README.md and index.html (plus CSS/JS as needed). "
+                "Keep the site small and finish quickly — prefer a clean single-page UI "
+                "over a large multi-file app. "
                 "Do not finish until index.html exists on disk in that folder. "
                 "When finished, reply with a short outcome summary and the exact token "
                 "ME3_JOB_DONE on its own line. Do not publish privately."

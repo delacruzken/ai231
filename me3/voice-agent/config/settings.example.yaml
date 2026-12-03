@@ -51,7 +51,8 @@ session:
   barge_in_hold_ms: 550
   barge_in_hangover_ms: 0
   # Quiet grace after soft-pause before abandoning (Pi/M1A level dips)
-  barge_in_abandon_ms: 400
+  barge_in_abandon_ms: 500
+  barge_in_cooldown_ms: 1000
   barge_in_energy_ratio: 2.5
   barge_in_energy_floor: 0.025
   ack_delay_ms: 700
@@ -71,6 +72,7 @@ models:
   tts: en_US-lessac-medium
   vad: silero-vad
   llm: claude-haiku-4-5  # confirm exact API id at first live call
+  opencode: anthropic/claude-haiku-4-5  # OpenCode coding jobs (BYOK Anthropic)
   asr_threads: 2
   tts_threads: 1
   vad_threads: 1
@@ -119,3 +121,34 @@ pending:
   m1a_device_path: true
   execution_permissions: true
   opencode_server: true
+
+documents:
+  # MEX4 document set (zip upload). Untrusted input: caps are enforced at ingest.
+  # Sized for a check-day zip of about 1 GB of mixed documents.
+  max_upload_mb: 3072
+  max_members: 50000
+  max_member_mb: 200
+  max_uncompressed_mb: 8192
+  max_compression_ratio: 200
+  max_chunks: 1500000
+  chunk_chars: 900
+  search_results: 5
+  workers: 0              # extraction processes; 0 = cpu count - 1
+  parallel_min_members: 40
+  max_file_seconds: 90
+  max_file_chars: 40000000
+  import_dir: workspaces/documents/incoming   # drop the zip here, then POST /api/documents/import
+  # Images / figures (PDF scans, PPTX/DOCX media) → OCR + optional vision captions into FTS.
+  # Install: pip install '.[documents-media]'  (pypdfium2 for PDF page render)
+  # Default: Anthropic vision (ANTHROPIC_API_KEY) — light on Pi; uses API credits per image.
+  # Local OCR optional: media_ocr_backend auto|rapidocr|tesseract (rapidocr needs Python <3.13).
+  media_enabled: true
+  media_ocr: true
+  media_caption: true
+  media_ocr_backend: anthropic     # anthropic | auto | rapidocr | tesseract | off
+  media_caption_backend: anthropic # anthropic | auto | off
+  media_min_page_chars: 40         # below this → treat PDF page as sparse/scan
+  media_max_images_per_file: 40
+  media_max_image_bytes: 1200000   # shrink vision uploads (JPEG) for speed/cost
+  media_max_side_px: 1024
+  media_vision_concurrency: 3      # parallel vision calls within one file

@@ -12,6 +12,27 @@ from urllib.parse import urljoin
 
 logger = logging.getLogger("me3.delegation.opencode")
 
+# ME3 default for OpenCode BYOK jobs (providerID/modelID for session.switchModel).
+DEFAULT_OPENCODE_MODEL = "anthropic/claude-haiku-4-5"
+
+
+def parse_model_ref(model: str | None) -> dict[str, str] | None:
+    """Parse ``provider/model`` (or bare model id) into OpenCode Model.Ref fields."""
+    raw = (model or "").strip()
+    if not raw:
+        return None
+    if "/" in raw:
+        provider_id, model_id = raw.split("/", 1)
+        provider_id = provider_id.strip()
+        model_id = model_id.strip()
+        if provider_id and model_id:
+            return {"id": model_id, "providerID": provider_id}
+        return None
+    # Bare Anthropic-style ids still used in ME3 settings.
+    if raw.startswith("claude-") or raw.startswith("anthropic."):
+        return {"id": raw, "providerID": "anthropic"}
+    return {"id": raw, "providerID": "opencode"}
+
 
 class OpenCodeClient:
     """OpenCode 2.x HTTP API (paths under /api/)."""
@@ -72,14 +93,36 @@ class OpenCodeClient:
                 pass
             return {"healthy": False, "provider": "opencode", "error": str(exc)[:200]}
 
-    def create_session(self, title: str | None = None) -> dict[str, Any]:
+    def create_session(
+        self,
+        title: str | None = None,
+        *,
+        directory: str | None = None,
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {}
         if title:
             body["title"] = title
+        # OpenCode v2: pin the session to an absolute project directory so the
+        # agent does not root at $HOME and stall on worktree discovery.
+        if directory:
+            body["location"] = {"directory": str(directory)}
         data = self.request("POST", "/api/session", body)
         if not isinstance(data, dict):
             raise RuntimeError(f"unexpected create session response: {data!r}")
         return data
+
+    def set_model(self, session_id: str, model: str | dict[str, str]) -> bool:
+        """Pin the session model (POST /api/session/:id/model). Returns True on success."""
+        ref = model if isinstance(model, dict) else parse_model_ref(model)
+        if not ref:
+            return False
+        body = {"model": {"id": ref["id"], "providerID": ref["providerID"]}}
+        try:
+            self.request("POST", f"/api/session/{session_id}/model", body)
+            return True
+        except RuntimeError:
+            logger.exception("opencode set_model failed session=%s model=%s", session_id, body)
+            return False
 
     def send_message_async(self, session_id: str, text: str, *, system: str | None = None) -> None:
         # v2 prompt API uses {text}; system prepended into text if provided.

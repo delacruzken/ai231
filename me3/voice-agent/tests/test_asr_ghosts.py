@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from me3.conversation.asr_filters import is_asr_ghost
+from me3.conversation.asr_filters import is_asr_ghost, is_weak_barge_interrupt
 from me3.conversation.turn_taker import TurnTaker, TurnTakerConfig
 
 
@@ -13,6 +13,13 @@ def test_ghost_tokens():
         assert is_asr_ghost(t), t
     for t in ("Who is the mayor?", "Set a timer for five minutes", "Thank you for the page"):
         assert not is_asr_ghost(t), t
+
+
+def test_weak_barge_interrupt_rejects_echo_scraps():
+    for t in ("one moment", "At it", "wait please", "so now"):
+        assert is_weak_barge_interrupt(t), t
+    for t in ("stop", "hold on", "What about the moisture content?", "Tell me the contribution for eighty bags"):
+        assert not is_weak_barge_interrupt(t), t
 
 
 def test_turn_taker_drops_ghost_instead_of_commit():
