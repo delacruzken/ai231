@@ -231,9 +231,9 @@ def extract_pdf(
             res.items.extend(_split_long(f"page {i}", text, limit))
         sparse = len(re.findall(r"[A-Za-z0-9]", text)) < opts.min_page_chars
         # Text-rich pages can still hide captions/callouts inside figures (e.g. a
-        # gray "In Laguna province…" box under a photo). Run media only when the
-        # page is sparse/scanned or names a FIGURE — one page render covers the
-        # photo + callout without OCR'ing every embedded XObject separately.
+        # labeled callout box under a photo). Run media only when the page is
+        # sparse/scanned or names a FIGURE — one page render covers the photo +
+        # callout without OCR'ing every embedded XObject separately.
         has_figure_ref = bool(re.search(r"\b(?:FIGURE|Figure|Fig\.?)\s*\d", text or ""))
         if not opts.enabled:
             if not text:

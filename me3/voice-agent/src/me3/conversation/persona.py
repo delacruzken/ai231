@@ -136,7 +136,7 @@ def build_system_prompt(
         "with create_repo_when_done=true and repo_name=X. Put the factual summary content "
         "in the specification so both README.md and a simple index.html UI can carry it. "
         "Do NOT set publish_when_done for that request — that would push into the existing "
-        "course Pages project. The session creates a separate repo, enables Pages on it "
+        "configured Pages project. The session creates a separate repo, enables Pages on it "
         "when possible, and announces the repo URL plus the site URL. Be honest if OpenCode "
         "was offline/auth-failed: files still get created from the brief, but it is not a "
         "full custom OpenCode build.\n"
