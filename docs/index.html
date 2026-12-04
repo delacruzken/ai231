@@ -1,21 +1,814 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Create a GitHub repository named &quot;Agriculture Learning Weekly&quot; with a</title>
-  <link rel="stylesheet" href="styles.css" />
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Q&A Reference: BS Applied Intelligence, 7-Eleven Operations & Inventory</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+            line-height: 1.6;
+            color: #333;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            padding: 20px;
+        }
+
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 12px;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+            overflow: hidden;
+        }
+
+        header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 40px 20px;
+            text-align: center;
+        }
+
+        header h1 {
+            font-size: 2.5em;
+            margin-bottom: 10px;
+            font-weight: 700;
+        }
+
+        header p {
+            font-size: 1.1em;
+            opacity: 0.95;
+            font-weight: 300;
+        }
+
+        nav {
+            display: flex;
+            justify-content: center;
+            gap: 10px;
+            flex-wrap: wrap;
+            padding: 20px;
+            background: #f8f9fa;
+            border-bottom: 1px solid #e0e0e0;
+        }
+
+        nav button {
+            padding: 10px 20px;
+            border: none;
+            background: white;
+            color: #667eea;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: 600;
+            transition: all 0.3s ease;
+            font-size: 0.95em;
+            border: 2px solid #667eea;
+        }
+
+        nav button:hover, nav button.active {
+            background: #667eea;
+            color: white;
+            transform: translateY(-2px);
+        }
+
+        main {
+            padding: 40px;
+            max-height: 70vh;
+            overflow-y: auto;
+        }
+
+        section {
+            display: none;
+        }
+
+        section.active {
+            display: block;
+            animation: fadeIn 0.3s ease;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; }
+            to { opacity: 1; }
+        }
+
+        h2 {
+            color: #667eea;
+            font-size: 1.8em;
+            margin-bottom: 25px;
+            padding-bottom: 10px;
+            border-bottom: 3px solid #667eea;
+        }
+
+        h3 {
+            color: #764ba2;
+            font-size: 1.3em;
+            margin-top: 30px;
+            margin-bottom: 15px;
+            padding-left: 15px;
+            border-left: 4px solid #764ba2;
+        }
+
+        .qa-item {
+            background: #f8f9fa;
+            padding: 20px;
+            margin: 15px 0;
+            border-radius: 8px;
+            border-left: 4px solid #667eea;
+            transition: all 0.3s ease;
+        }
+
+        .qa-item:hover {
+            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.1);
+            transform: translateX(5px);
+        }
+
+        .qa-item strong {
+            color: #667eea;
+            font-size: 1.05em;
+            display: block;
+            margin-bottom: 8px;
+            cursor: pointer;
+            user-select: none;
+        }
+
+        .qa-item strong::before {
+            content: "Q: ";
+            font-weight: 700;
+        }
+
+        .qa-answer {
+            color: #555;
+            line-height: 1.8;
+            padding-left: 10px;
+            margin-top: 10px;
+        }
+
+        .qa-answer::before {
+            content: "A: ";
+            color: #764ba2;
+            font-weight: 700;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 20px 0;
+            background: white;
+            border-radius: 8px;
+            overflow: hidden;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+        }
+
+        th {
+            background: #667eea;
+            color: white;
+            padding: 15px;
+            text-align: left;
+            font-weight: 600;
+        }
+
+        td {
+            padding: 12px 15px;
+            border-bottom: 1px solid #e0e0e0;
+        }
+
+        tr:hover {
+            background: #f8f9fa;
+        }
+
+        ul, ol {
+            margin-left: 20px;
+            margin-top: 10px;
+        }
+
+        li {
+            margin: 8px 0;
+            line-height: 1.8;
+        }
+
+        .metric-box {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+            gap: 20px;
+            margin: 25px 0;
+        }
+
+        .metric-card {
+            background: linear-gradient(135deg, #667eea15 0%, #764ba215 100%);
+            padding: 20px;
+            border-radius: 8px;
+            border-left: 4px solid #667eea;
+            text-align: center;
+        }
+
+        .metric-card h4 {
+            color: #667eea;
+            margin-bottom: 10px;
+            font-weight: 600;
+        }
+
+        .metric-card p {
+            font-size: 0.95em;
+            color: #666;
+            line-height: 1.6;
+        }
+
+        .search-box {
+            margin-bottom: 25px;
+        }
+
+        .search-box input {
+            width: 100%;
+            padding: 12px 15px;
+            border: 2px solid #e0e0e0;
+            border-radius: 6px;
+            font-size: 1em;
+            transition: border-color 0.3s ease;
+        }
+
+        .search-box input:focus {
+            outline: none;
+            border-color: #667eea;
+            box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+        }
+
+        .hidden {
+            display: none !important;
+        }
+
+        footer {
+            background: #f8f9fa;
+            padding: 20px;
+            text-align: center;
+            color: #666;
+            font-size: 0.9em;
+            border-top: 1px solid #e0e0e0;
+        }
+
+        .back-to-top {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            width: 50px;
+            height: 50px;
+            background: #667eea;
+            color: white;
+            border: none;
+            border-radius: 50%;
+            cursor: pointer;
+            font-size: 24px;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.4);
+            transition: all 0.3s ease;
+        }
+
+        .back-to-top:hover {
+            background: #764ba2;
+            transform: translateY(-3px);
+        }
+
+        .back-to-top.show {
+            display: flex;
+        }
+
+        @media (max-width: 768px) {
+            header h1 {
+                font-size: 1.8em;
+            }
+
+            main {
+                padding: 20px;
+                max-height: 60vh;
+            }
+
+            nav {
+                gap: 5px;
+            }
+
+            nav button {
+                padding: 8px 12px;
+                font-size: 0.85em;
+            }
+
+            .metric-box {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .highlight {
+            background: #fffacd;
+            padding: 2px 4px;
+            border-radius: 2px;
+            font-weight: 500;
+        }
+    </style>
 </head>
 <body>
-  <main>
-    <p class="eyebrow">ME3 mock site</p>
-    <h1>Create a GitHub repository named &quot;Agriculture Learning Weekly&quot; with a</h1>
-    <p class="lede">Placeholder landing page generated because OpenCode was offline. Restart <code>opencode serve</code> for a fuller build.</p>
-    <section class="card">
-      <h2>Job specification</h2>
-      <p>Create a GitHub repository named &quot;Agriculture Learning Weekly&quot; with a summary of recent agricultural news from late November through early December 2026. Include sections on: 1) U.S. crop harvests (corn at 97% complete, cotton at 88%, sorghum at 91%, peanuts at 97%, sunflowers at 91%), 2) grain market prices (December corn futures at $4.415/bu, January soybeans at $11.9375, December wheat at $5.9125), 3) USDA WASDE report and market outlook, 4) Farm Bill legislative status and SNAP funding negotiations, 5) Future of Agriculture Summit highlights focusing on applied research needs. Build as a clean, responsive website with a home page listing key news items, individual article pages, and a weekly summary dashboard. Use modern styling and make it easy to update weekly. Include navigation and a footer with publication date.</p>
-    </section>
-    <footer>Built by ME3 MockWorker · publishable to GitHub Pages</footer>
-  </main>
+    <div class="container">
+        <header>
+            <h1>📚 Q&A Reference Guide</h1>
+            <p>BS Applied Intelligence • 7-Eleven Operations • Inventory Management</p>
+        </header>
+
+        <nav>
+            <button class="tab-btn active" onclick="switchTab(event, 'program')">🎓 BS Applied Intelligence</button>
+            <button class="tab-btn" onclick="switchTab(event, 'operations')">🏪 7-Eleven Operations</button>
+            <button class="tab-btn" onclick="switchTab(event, 'inventory')">📦 Inventory Management</button>
+        </nav>
+
+        <main>
+            <!-- BS Applied Intelligence Section -->
+            <section id="program" class="active">
+                <h2>🎓 BS Applied Intelligence Program</h2>
+
+                <div class="search-box">
+                    <input type="text" id="searchProgram" placeholder="Search program topics..." onkeyup="filterQA(this, 'program')">
+                </div>
+
+                <h3>Program Overview</h3>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What is the BS Applied Intelligence program?</strong>
+                    <div class="qa-answer">A 152-unit, 4-year degree program designed to prepare students for careers in AI and intelligent systems. The program includes 51 courses spanning AI, Computer Science, Mathematics, General Education, Data Science, Physical Education, and Networking, culminating in a capstone project.</div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">How many courses are in the program?</strong>
+                    <div class="qa-answer">The program includes <span class="highlight">51 courses</span> totaling <span class="highlight">152 units</span> across 8 course categories.</div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What are the major learning outcomes?</strong>
+                    <div class="qa-answer">Students develop competencies in:
+                    <ul style="margin-left: 30px;">
+                        <li>AI fundamentals and applications</li>
+                        <li>Software development and systems thinking</li>
+                        <li>Data analysis and machine learning</li>
+                        <li>Network infrastructure and security</li>
+                        <li>Professional communication and ethics</li>
+                        <li>Independent research and innovation</li>
+                    </ul></div>
+                </div>
+
+                <h3>Course Structure & Categories</h3>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What course categories does the program offer?</strong>
+                    <div class="qa-answer">
+                    <ul style="margin-left: 30px;">
+                        <li><strong>AI (Artificial Intelligence)</strong>: Core AI theory and algorithms</li>
+                        <li><strong>CS (Computer Science)</strong>: Programming and software engineering</li>
+                        <li><strong>MT (Mathematics)</strong>: Foundational and applied mathematics</li>
+                        <li><strong>GE (General Education)</strong>: Communication, ethics, and liberal arts</li>
+                        <li><strong>DS (Data Science)</strong>: Analytics, statistics, and big data</li>
+                        <li><strong>PE (Physical Education)</strong>: Health and wellness</li>
+                        <li><strong>NT (Networking)</strong>: Systems, infrastructure, and security</li>
+                        <li><strong>Capstone</strong>: Industry-focused applied project</li>
+                    </ul></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What is the capstone course?</strong>
+                    <div class="qa-answer">A culminating course where students apply their learning to solve a real-world problem or build a significant AI/systems project, often in collaboration with industry partners.</div>
+                </div>
+
+                <h3>Admission & Requirements</h3>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What are the admission requirements?</strong>
+                    <div class="qa-answer">Specific requirements are outlined in the program curriculum, typically including:
+                    <ul style="margin-left: 30px;">
+                        <li>High school diploma or equivalent</li>
+                        <li>Competitive entrance exam (if applicable)</li>
+                        <li>Minimum GPA or academic standing</li>
+                        <li>English language proficiency</li>
+                    </ul></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What are the retention requirements?</strong>
+                    <div class="qa-answer">Students must maintain:
+                    <ul style="margin-left: 30px;">
+                        <li>Minimum GPA throughout the program</li>
+                        <li>Satisfactory progress in major courses</li>
+                        <li>Completion of prerequisite courses before advancing</li>
+                    </ul></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What is required to graduate?</strong>
+                    <div class="qa-answer">Graduates must:
+                    <ul style="margin-left: 30px;">
+                        <li>Complete all 152 units across 51 courses</li>
+                        <li>Achieve minimum grades in core courses</li>
+                        <li>Successfully complete and present capstone project</li>
+                        <li>Meet all institutional and accreditation standards</li>
+                    </ul></div>
+                </div>
+
+                <h3>Career Paths</h3>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What careers can graduates pursue?</strong>
+                    <div class="qa-answer">Common career paths include:
+                    <ul style="margin-left: 30px;">
+                        <li>AI/ML Engineer or Researcher</li>
+                        <li>Software Developer or Architect</li>
+                        <li>Data Scientist or Analyst</li>
+                        <li>Systems Engineer or Network Administrator</li>
+                        <li>IT Consultant or Technology Manager</li>
+                        <li>Security Specialist</li>
+                        <li>Product Manager (Tech)</li>
+                    </ul></div>
+                </div>
+            </section>
+
+            <!-- 7-Eleven Operations Section -->
+            <section id="operations">
+                <h2>🏪 7-Eleven Philippines Operations</h2>
+
+                <div class="search-box">
+                    <input type="text" id="searchOps" placeholder="Search operations topics..." onkeyup="filterQA(this, 'operations')">
+                </div>
+
+                <h3>Branch Overview</h3>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">How many 7-Eleven branches are in the Philippines directory?</strong>
+                    <div class="qa-answer">The directory includes <span class="highlight">88 fictional branches</span> distributed across three major regions.</div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What regions are covered?</strong>
+                    <div class="qa-answer">
+                    <table>
+                        <tr>
+                            <th>Region</th>
+                            <th>Branches</th>
+                            <th>Percentage</th>
+                        </tr>
+                        <tr>
+                            <td>Luzon</td>
+                            <td>48</td>
+                            <td>54.5%</td>
+                        </tr>
+                        <tr>
+                            <td>Visayas</td>
+                            <td>26</td>
+                            <td>29.5%</td>
+                        </tr>
+                        <tr>
+                            <td>Mindanao</td>
+                            <td>14</td>
+                            <td>16%</td>
+                        </tr>
+                    </table></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What is the geographic distribution?</strong>
+                    <div class="qa-answer">Branches span multiple cities and provinces, each with unique store codes, assigned managers, and operational characteristics. The distribution reflects population centers and retail demand across the country.</div>
+                </div>
+
+                <h3>Store Operations</h3>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">How many stores are in a typical 7-Eleven branch?</strong>
+                    <div class="qa-answer">The directory includes 24/7 store counts per branch, varying by location and market demand. Branches may operate 1 to multiple 24-hour stores depending on the market.</div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What is the average staff per store?</strong>
+                    <div class="qa-answer">Average staffing levels are documented per branch, reflecting operational needs and store size. This typically ranges based on store volume and shift coverage requirements to maintain 24/7 operations.</div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What information is tracked for each branch?</strong>
+                    <div class="qa-answer">
+                    <ul style="margin-left: 30px;">
+                        <li>Branch name and store codes</li>
+                        <li>City and region/province</li>
+                        <li>Branch manager name</li>
+                        <li>Number of 24/7 stores</li>
+                        <li>Average staff per store</li>
+                        <li>Contact and operational details</li>
+                    </ul></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">Who manages a 7-Eleven branch?</strong>
+                    <div class="qa-answer">Each branch has an assigned Branch Manager responsible for:
+                    <ul style="margin-left: 30px;">
+                        <li>Daily operations and staff supervision</li>
+                        <li>Store performance and compliance</li>
+                        <li>Customer service standards</li>
+                        <li>Inventory and supply chain coordination</li>
+                        <li>Regional strategy implementation</li>
+                    </ul></div>
+                </div>
+
+                <h3>Key Operational Metrics</h3>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What makes an effective branch?</strong>
+                    <div class="qa-answer">Success factors include:
+                    <ul style="margin-left: 30px;">
+                        <li>Proper staffing levels for peak hours</li>
+                        <li>Strong inventory management</li>
+                        <li>Consistent store cleanliness and presentation</li>
+                        <li>Customer satisfaction and service quality</li>
+                        <li>Sales performance vs. targets</li>
+                        <li>Staff training and retention</li>
+                    </ul></div>
+                </div>
+            </section>
+
+            <!-- Inventory Management Section -->
+            <section id="inventory">
+                <h2>📦 Inventory Management Concepts</h2>
+
+                <div class="search-box">
+                    <input type="text" id="searchInv" placeholder="Search inventory topics..." onkeyup="filterQA(this, 'inventory')">
+                </div>
+
+                <h3>Data Dictionary & Key Fields</h3>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What fields are tracked in the Store Inventory System?</strong>
+                    <div class="qa-answer">The system tracks comprehensive inventory data:
+                    <table>
+                        <tr>
+                            <th>Field</th>
+                            <th>Purpose</th>
+                        </tr>
+                        <tr>
+                            <td><strong>Item/SKU</strong></td>
+                            <td>Unique product identifier</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Pricing</strong></td>
+                            <td>Unit price and cost</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Margin %</strong></td>
+                            <td>Profit margin percentage</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Shelf Qty</strong></td>
+                            <td>Units available on sales floor</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Stockroom Qty</strong></td>
+                            <td>Units in backroom storage</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Reorder Point</strong></td>
+                            <td>Minimum inventory threshold</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Stock Value</strong></td>
+                            <td>Total inventory value (qty × cost)</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Delivery Date</strong></td>
+                            <td>Last/next shipment date</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Expiry Status</strong></td>
+                            <td>Expiration date and freshness status</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Storage Type</strong></td>
+                            <td>Cooler, shelf, freezer, etc.</td>
+                        </tr>
+                        <tr>
+                            <td><strong>30-Day Sales</strong></td>
+                            <td>Historical sales volume</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Days of Cover</strong></td>
+                            <td>How many days current stock supports sales</td>
+                        </tr>
+                    </table></div>
+                </div>
+
+                <h3>Key Metrics & Best Practices</h3>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What is "Days of Cover"?</strong>
+                    <div class="qa-answer">The number of days the current inventory level can support at the current sales rate. <strong>Calculation</strong>: (Total Stock Qty) ÷ (Average Daily Sales). A key metric for predicting stockouts and planning replenishment.</div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">How is Reorder Point determined?</strong>
+                    <div class="qa-answer"><strong>Formula</strong>: Reorder Point = (Lead Time in Days) × (Average Daily Sales) + Safety Stock
+                    <ul style="margin-left: 30px;">
+                        <li>Ensures adequate inventory during supplier lead time</li>
+                        <li>Prevents stockouts while minimizing overstock</li>
+                        <li>Balances carrying costs with availability needs</li>
+                    </ul></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What does Margin % indicate?</strong>
+                    <div class="qa-answer"><strong>Formula</strong>: Margin % = ((Selling Price - Cost) ÷ Selling Price) × 100
+                    <ul style="margin-left: 30px;">
+                        <li>Higher margin = better profitability per unit</li>
+                        <li>Must balance with sales volume and competitive positioning</li>
+                        <li>Helps identify high-profit product categories</li>
+                    </ul></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">Why is Expiry Status critical?</strong>
+                    <div class="qa-answer">Perishable goods (food, beverages, pharmacy) have expiration dates. The system tracks:
+                    <ul style="margin-left: 30px;">
+                        <li>Expiration date approach</li>
+                        <li>Stock rotation (FIFO - First In, First Out)</li>
+                        <li>Waste prevention and cost control</li>
+                        <li>Regulatory compliance</li>
+                        <li>Customer safety and product quality</li>
+                    </ul></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">How does Storage Type affect inventory management?</strong>
+                    <div class="qa-answer">Different product categories require specific storage:
+                    <ul style="margin-left: 30px;">
+                        <li><strong>Cooler</strong>: Beverages, dairy, prepared foods</li>
+                        <li><strong>Freezer</strong>: Frozen items, ice cream</li>
+                        <li><strong>Shelf</strong>: Dry goods, packaged snacks, non-food items</li>
+                        <li><strong>Ambient</strong>: Room temperature storage</li>
+                    </ul>
+                    Proper storage maintains product quality and extends shelf life.</div>
+                </div>
+
+                <h3>Operational Best Practices</h3>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What is the ideal inventory turnover strategy?</strong>
+                    <div class="qa-answer">Balance between:
+                    <ol style="margin-left: 30px;">
+                        <li><strong>High Stock Levels</strong>: Prevent stockouts, ensure availability</li>
+                        <li><strong>Low Stock Levels</strong>: Reduce waste, free up capital, minimize spoilage</li>
+                        <li><strong>Optimal Strategy</strong>: Maintain stock just above reorder point with safety buffer based on demand volatility</li>
+                    </ol></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">How should daily inventory decisions be made?</strong>
+                    <div class="qa-answer">Use data-driven approach:
+                    <ul style="margin-left: 30px;">
+                        <li>Monitor 30-Day Sales trends</li>
+                        <li>Calculate Days of Cover</li>
+                        <li>Compare current stock vs. Reorder Point</li>
+                        <li>Review Expiry Status regularly</li>
+                        <li>Adjust order quantities based on sales velocity</li>
+                        <li>Plan for seasonal demand changes</li>
+                    </ul></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What prevents stockouts?</strong>
+                    <div class="qa-answer">
+                    <ul style="margin-left: 30px;">
+                        <li>Accurate Reorder Point setting</li>
+                        <li>Regular monitoring of stock levels</li>
+                        <li>Fast supplier response time (lead time)</li>
+                        <li>Safety stock buffer for demand spikes</li>
+                        <li>Sales forecasting and trend analysis</li>
+                        <li>Automated reorder triggers</li>
+                    </ul></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">How is waste minimized?</strong>
+                    <div class="qa-answer">
+                    <ul style="margin-left: 30px;">
+                        <li>FIFO rotation (Expiry Status awareness)</li>
+                        <li>Accurate demand forecasting (30-Day Sales)</li>
+                        <li>Proper storage conditions (Storage Type)</li>
+                        <li>Regular stock audits</li>
+                        <li>Markdown/promotion strategy for slow-moving items</li>
+                        <li>Coordination between branches for redistribution</li>
+                    </ul></div>
+                </div>
+
+                <div class="qa-item">
+                    <strong onclick="toggleAnswer(this)">What is Stock Value and why track it?</strong>
+                    <div class="qa-answer"><strong>Definition</strong>: Total inventory value = (Shelf Qty + Stockroom Qty) × Unit Cost
+                    <ul style="margin-left: 30px;">
+                        <li>Financial asset tracking for balance sheet</li>
+                        <li>Working capital management</li>
+                        <li>Identifies slow-moving, high-value items</li>
+                        <li>Helps optimize inventory investment</li>
+                        <li>Used in quarterly financial reporting</li>
+                    </ul></div>
+                </div>
+            </section>
+        </main>
+
+        <footer>
+            <p><strong>Q&A Reference Guide</strong> • BS Applied Intelligence Curriculum | 7-Eleven Branch Directory | 7-Eleven Inventory Management System</p>
+            <p style="margin-top: 10px; opacity: 0.7;">Last Updated: December 2024 | <a href="README.md" style="color: #667eea; text-decoration: none;">📄 View Full README</a></p>
+        </footer>
+    </div>
+
+    <button class="back-to-top" onclick="scrollToTop()">↑</button>
+
+    <script>
+        function switchTab(e, tabName) {
+            // Hide all sections
+            const sections = document.querySelectorAll('section');
+            sections.forEach(section => section.classList.remove('active'));
+
+            // Remove active from all buttons
+            const buttons = document.querySelectorAll('.tab-btn');
+            buttons.forEach(btn => btn.classList.remove('active'));
+
+            // Show selected section and mark button as active
+            document.getElementById(tabName).classList.add('active');
+            e.target.classList.add('active');
+
+            // Clear search boxes
+            document.querySelectorAll('.search-box input').forEach(input => input.value = '');
+            document.querySelectorAll('.qa-item').forEach(item => item.classList.remove('hidden'));
+
+            // Reset scroll
+            const main = document.querySelector('main');
+            main.scrollTop = 0;
+        }
+
+        function toggleAnswer(element) {
+            const answer = element.nextElementSibling;
+            if (answer.style.display === 'none') {
+                answer.style.display = 'block';
+            } else {
+                answer.style.display = 'none';
+            }
+        }
+
+        function filterQA(input, section) {
+            const query = input.value.toLowerCase();
+            const sectionElement = document.getElementById(section);
+            const qaItems = sectionElement.querySelectorAll('.qa-item');
+
+            qaItems.forEach(item => {
+                const question = item.querySelector('strong').textContent.toLowerCase();
+                const answer = item.querySelector('.qa-answer').textContent.toLowerCase();
+
+                if (question.includes(query) || answer.includes(query)) {
+                    item.classList.remove('hidden');
+                } else {
+                    item.classList.add('hidden');
+                }
+            });
+        }
+
+        function scrollToTop() {
+            const main = document.querySelector('main');
+            main.scrollTop = 0;
+        }
+
+        // Show/hide back-to-top button
+        document.querySelector('main').addEventListener('scroll', function() {
+            const btn = document.querySelector('.back-to-top');
+            if (this.scrollTop > 300) {
+                btn.classList.add('show');
+            } else {
+                btn.classList.remove('show');
+            }
+        });
+
+        // Add smooth expand/collapse for answers
+        document.querySelectorAll('.qa-item strong').forEach(element => {
+            element.style.cursor = 'pointer';
+            element.addEventListener('click', function() {
+                const answer = this.nextElementSibling;
+                answer.style.transition = 'all 0.3s ease';
+            });
+        });
+
+        // Show answers on load for first few items
+        window.addEventListener('load', function() {
+            const qaItems = document.querySelectorAll('.qa-item');
+            qaItems.forEach((item, index) => {
+                const answer = item.querySelector('.qa-answer');
+                if (index < 3) {
+                    answer.style.display = 'block';
+                } else {
+                    answer.style.display = 'none';
+                }
+            });
+        });
+    </script>
 </body>
 </html>
