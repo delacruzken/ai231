@@ -13,14 +13,14 @@ from zoneinfo import ZoneInfo
 from me3.profile.owner import format_owner_for_prompt, format_publication_for_prompt
 
 # Deck §2 — keep in sync with docs/PROMPT_v1.md
-PROMPT_VERSION = "v1.4"
+PROMPT_VERSION = "v1.8"
 
 
 def format_document_set_for_prompt(document_set: dict[str, Any] | None) -> str:
     """Document-first rules when the owner has loaded a reference set (MEX4).
 
-    The set is described by size, formats, and top-level folders only. At check-day scale
-    (thousands of files) a file list is noise, and file names must never be spoken.
+    Small ready sets may include basenames so inventory questions work. Large
+    check-day sets stay count/folder-only; use doc_list when the owner asks for names.
     """
     if not document_set:
         return ""
@@ -28,6 +28,10 @@ def format_document_set_for_prompt(document_set: dict[str, Any] | None) -> str:
     kinds = ", ".join(f"{n} {fmt}" for fmt, n in sorted(formats.items(), key=lambda kv: -kv[1])[:8]) or "mixed files"
     folders = ", ".join((document_set.get("folders") or [])[:15])
     topics = f" Top-level folders: {folders}." if folders else ""
+    file_names = [str(n).strip() for n in (document_set.get("files") or []) if str(n).strip()]
+    listing = ""
+    if file_names and int(document_set.get("file_count") or 0) <= 24:
+        listing = " Files in this set: " + ", ".join(file_names[:24]) + "."
     indexing = ""
     if document_set.get("status") == "indexing":
         indexing = (
@@ -37,19 +41,26 @@ def format_document_set_for_prompt(document_set: dict[str, Any] | None) -> str:
         )
     return (
         f"Reference documents: the owner loaded a document set of {document_set.get('file_count', 0)} "
-        f"files ({kinds}).{topics}{indexing} Questions can be about anything the documents cover, "
+        f"files ({kinds}).{topics}{listing}{indexing} Questions can be about anything the documents cover, "
         "in any industry or subject. For every question that is not about timers, notes, jobs, "
-        "publishing, or the clock, call doc_search first and answer from the returned passages. "
-        "Search with the words a document would use, not only the owner's wording: when a search "
-        "misses, search again with synonyms, the formal or technical term, or related names, and "
-        "use alternate_queries to try several phrasings at once. Copy names, codes, figures, and "
-        "dates exactly as the passage states them; for a calculation, read the figures from the "
-        "passages and do the arithmetic. An answer may need several passages or documents, or a "
-        "document plus web_search for something outside them (a current figure, a general fact); "
-        "combine them and say which part came from your documents and which from the web. Never "
-        "say file names, paths, sheet names, or page or slide numbers aloud; just give the answer. "
-        "If neither the documents nor the web give the answer, say so plainly. Never answer from "
-        "training memory. Use doc_read only when a passage is cut off or a whole table is needed.\n"
+        "publishing, the clock, or an explicit file inventory, call doc_search first and answer "
+        "from the returned passages. When the owner asks what files are loaded or for file names, "
+        "call doc_list (or use the Files list above) and say the names. Search with the words a "
+        "document would use, not only the owner's wording: when a search misses, search again with "
+        "synonyms, the formal or technical term, or related names, and use alternate_queries to try "
+        "several phrasings at once. Copy names, codes, figures, and dates exactly as the passage "
+        "states them; for a calculation, read the figures from the passages and do the arithmetic. "
+        "Never invent a store, branch, course, person, or product name: if a passage has a code or "
+        "figures but not the matching title in the same text, call doc_read on that file/location "
+        "before answering, or state only the fields the passage actually names. Keep a code tied "
+        "only to the entity the passage attaches it to. An answer may need several passages or "
+        "documents, or a document plus web_search for something outside them (a current figure, a "
+        "general fact); combine them and say which part came from your documents and which from "
+        "the web. Do not volunteer file paths, sheet names, or page or slide numbers in ordinary "
+        "answers — just give the answer — but if the owner asks for file names or a file list, say "
+        "them. If neither the documents nor the web give the answer, say so plainly. Never answer "
+        "from training memory. Use doc_read when a passage is cut off, a profile looks split across "
+        "sections, or a whole table is needed.\n"
     )
 
 
@@ -87,7 +98,8 @@ def build_system_prompt(
         "features, tools, or example tasks (no timers/notes/search/coding/publishing "
         "menus). Just greet and invite them to say what they need.\n"
         "Never use markdown, asterisks, bullets, code fences, or other markup — "
-        "the reply is read aloud by text-to-speech.\n"
+        "the reply is read aloud by text-to-speech. Never wrap titles or names in "
+        "asterisks (write Principles of Machine Learning, not **Principles**).\n"
         "When a request needs action or evidence, use your tools; discover details "
         "from each tool's schema and do not invent APIs. Do not advertise the tool "
         "list unless the owner asks what you can do.\n"
@@ -153,11 +165,12 @@ def build_system_prompt(
         "confirm=true. Only share the Pages URL after publish_site returns ok for this "
         "job. If publish says no workspace matched the hint, say so — do not publish an "
         "unrelated page.\n"
-        "Chat turns reset when the process restarts. Timers, notes, and coding jobs "
-        "are cleared each time the session is turned ON; the owner profile and "
-        "publication history persist. If asked about prior jobs or finished work in "
-        "this session, call jobs_status and read the jobs list/summary — do not claim "
-        "there were none without checking.\n"
+        "Each process restart and UI page load is a fresh run: document sets, coding "
+        "jobs, timers, notes, and chat turns are cleared. Turning the session ON also "
+        "clears timers, notes, and jobs (document sets stay until the next fresh run). "
+        "The owner profile and publication history persist. If asked about prior jobs "
+        "or finished work in this session, call jobs_status and read the jobs "
+        "list/summary — do not claim there were none without checking.\n"
         "When a request is ambiguous or high-stakes, ask one short clarifying question. "
         "When evidence conflicts or is thin, say so briefly.\n"
         "Do not invent credentials or private data. Do not claim biometric speaker identity. "

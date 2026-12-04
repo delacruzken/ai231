@@ -65,6 +65,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print fd-benchmark launcher check command for Phase 8",
     )
+    parser.add_argument(
+        "--no-opencode-autostart",
+        action="store_true",
+        help="Do not spawn opencode serve; use whatever is already on OPENCODE_URL",
+    )
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
@@ -103,6 +108,13 @@ def main(argv: list[str] | None = None) -> int:
     if cfg.ui.require_token and not secrets.me3_ui_token:
         logger.error("Set ME3_UI_TOKEN in .env before --serve")
         return 1
+
+    if not args.no_opencode_autostart:
+        from me3.delegation.opencode_sidecar import ensure_opencode_running
+
+        ensure_opencode_running(secrets)
+    else:
+        logger.info("OpenCode autostart skipped (--no-opencode-autostart)")
 
     import uvicorn
 

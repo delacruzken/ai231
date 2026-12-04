@@ -687,15 +687,23 @@ def extract(
     return res
 
 
-def pack(items: list[tuple[str, str]], chunk_chars: int) -> list[tuple[str, str]]:
+def pack(
+    items: list[tuple[str, str]],
+    chunk_chars: int,
+    *,
+    overlap_chars: int = 240,
+) -> list[tuple[str, str]]:
     """Group consecutive labeled pieces into chunks up to ``chunk_chars``.
 
     Returns (location, text) pairs. A chunk spanning several labels gets a range label.
+    ``overlap_chars`` carries the tail of each chunk into the next so entity titles
+    (branch headers, course codes) stay visible beside the following detail rows.
     """
     out: list[tuple[str, str]] = []
     buf: list[str] = []
     labels: list[str] = []
     size = 0
+    overlap_chars = max(0, int(overlap_chars))
 
     def flush() -> None:
         if not buf:
@@ -703,10 +711,27 @@ def pack(items: list[tuple[str, str]], chunk_chars: int) -> list[tuple[str, str]
         loc = labels[0] if len(set(labels)) == 1 else f"{labels[0]} to {labels[-1]}"
         out.append((loc, "\n".join(buf)))
 
+    def _overlap_prefix() -> tuple[list[str], list[str], int]:
+        if overlap_chars <= 0 or not buf:
+            return [], [], 0
+        # Last piece alone may exceed the budget — keep only its tail.
+        if len(buf[-1]) >= overlap_chars:
+            return [buf[-1][-overlap_chars:]], [labels[-1]], overlap_chars
+        keep_b: list[str] = []
+        keep_l: list[str] = []
+        keep_s = 0
+        for lab, piece in zip(reversed(labels), reversed(buf)):
+            if keep_s + len(piece) > overlap_chars and keep_b:
+                break
+            keep_b.insert(0, piece)
+            keep_l.insert(0, lab)
+            keep_s += len(piece) + 1
+        return keep_b, keep_l, keep_s
+
     for label, text in items:
         if buf and size + len(text) > chunk_chars:
             flush()
-            buf, labels, size = [], [], 0
+            buf, labels, size = _overlap_prefix()
         buf.append(text)
         labels.append(label)
         size += len(text) + 1

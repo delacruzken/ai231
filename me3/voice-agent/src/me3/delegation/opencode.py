@@ -12,8 +12,24 @@ from urllib.parse import urljoin
 
 logger = logging.getLogger("me3.delegation.opencode")
 
-# ME3 default for OpenCode BYOK jobs (providerID/modelID for session.switchModel).
+# Preferred when Anthropic BYOK is connected; otherwise we fall back to free OpenCode models.
 DEFAULT_OPENCODE_MODEL = "anthropic/claude-haiku-4-5"
+
+# Tried in order when the preferred model is missing from GET /api/model.
+OPENCODE_MODEL_FALLBACKS: tuple[str, ...] = (
+    "anthropic/claude-haiku-4-5",
+    "anthropic/claude-sonnet-4-5",
+    "opencode/big-pickle",
+    "opencode/deepseek-v4.1-flash-free",
+    "opencode/hy4-flash-free",
+    "opencode/mimo-v2.6-flash-free",
+    "opencode/flint-40b-free",
+    "opencode/iceman-free",
+    "opencode/tidepool-alpha-free",
+    "opencode/seaglass-alpha-free",
+    "opencode/nemotron-3.5-lightning-free",
+    "opencode/nemotron-3.5-super-vl-free",
+)
 
 
 def parse_model_ref(model: str | None) -> dict[str, str] | None:
@@ -32,6 +48,40 @@ def parse_model_ref(model: str | None) -> dict[str, str] | None:
     if raw.startswith("claude-") or raw.startswith("anthropic."):
         return {"id": raw, "providerID": "anthropic"}
     return {"id": raw, "providerID": "opencode"}
+
+
+def format_model_ref(ref: dict[str, str] | None) -> str:
+    if not ref:
+        return ""
+    return f"{ref['providerID']}/{ref['id']}"
+
+
+def pick_available_model(
+    preferred: str | None,
+    available: list[str],
+    *,
+    fallbacks: tuple[str, ...] = OPENCODE_MODEL_FALLBACKS,
+) -> str | None:
+    """Return preferred if listed, else first fallback hit, else first available chat model."""
+    avail = []
+    seen: set[str] = set()
+    for item in available:
+        key = (item or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        avail.append(key)
+    if not avail:
+        return None
+    avail_set = set(avail)
+    candidates: list[str] = []
+    for cand in ((preferred or "").strip(), *fallbacks):
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    for cand in candidates:
+        if cand in avail_set:
+            return cand
+    return avail[0]
 
 
 class OpenCodeClient:
@@ -111,6 +161,28 @@ class OpenCodeClient:
             raise RuntimeError(f"unexpected create session response: {data!r}")
         return data
 
+    def list_models(self) -> list[str]:
+        """Return ``providerID/modelID`` strings from GET /api/model (chat models only)."""
+        try:
+            data = self.request("GET", "/api/model")
+        except RuntimeError:
+            logger.exception("opencode list_models failed")
+            return []
+        rows = data if isinstance(data, list) else []
+        out: list[str] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            # Prefer chat; skip unknown non-chat types when present.
+            row_type = (row.get("type") or "chat").strip().lower()
+            if row_type and row_type != "chat":
+                continue
+            provider = (row.get("providerID") or "").strip()
+            model_id = (row.get("id") or row.get("modelID") or "").strip()
+            if provider and model_id:
+                out.append(f"{provider}/{model_id}")
+        return out
+
     def set_model(self, session_id: str, model: str | dict[str, str]) -> bool:
         """Pin the session model (POST /api/session/:id/model). Returns True on success."""
         ref = model if isinstance(model, dict) else parse_model_ref(model)
@@ -123,6 +195,38 @@ class OpenCodeClient:
         except RuntimeError:
             logger.exception("opencode set_model failed session=%s model=%s", session_id, body)
             return False
+
+    def resolve_and_set_model(self, session_id: str, preferred: str | None = None) -> str:
+        """Pin an available model: preferred if listed, else fallback chain, else first chat model.
+
+        OpenCode accepts set_model for providers that are not connected (HTTP 204) and then
+        shows "Model unavailable" in the UI — so we must validate against GET /api/model.
+        """
+        preferred_s = (preferred or "").strip() or DEFAULT_OPENCODE_MODEL
+        available = self.list_models()
+        chosen = pick_available_model(preferred_s, available)
+        if not chosen:
+            # Catalog empty / unreachable — still try preferred so callers get a clear failure.
+            if self.set_model(session_id, preferred_s):
+                logger.warning(
+                    "opencode model catalog empty; pinned preferred without validation session=%s model=%s",
+                    session_id,
+                    preferred_s,
+                )
+                return preferred_s
+            raise RuntimeError(
+                f"OpenCode has no available models and refused preferred {preferred_s!r}"
+            )
+        if chosen != preferred_s:
+            logger.warning(
+                "opencode model %s unavailable; falling back to %s (catalog=%s)",
+                preferred_s,
+                chosen,
+                available[:8],
+            )
+        if not self.set_model(session_id, chosen):
+            raise RuntimeError(f"OpenCode refused model {chosen!r}")
+        return chosen
 
     def send_message_async(self, session_id: str, text: str, *, system: str | None = None) -> None:
         # v2 prompt API uses {text}; system prepended into text if provided.

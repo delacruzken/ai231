@@ -4,6 +4,27 @@ from __future__ import annotations
 
 import re
 
+# High-confidence Kroko mishearings for course / curriculum talk.
+_ASR_CORRECTIONS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bpre[-\s]?acquisitive\b", re.IGNORECASE), "prerequisite"),
+    (re.compile(r"\bpre[-\s]?acquisition\b", re.IGNORECASE), "prerequisite"),
+    # "courses in order" often lands as "horses in order" after "path".
+    (re.compile(r"\b(?:the\s+)?horses\s+in\s+order\b", re.IGNORECASE), "the courses in order"),
+    (re.compile(r"\bgive\s+me\s+the\s+horses\b", re.IGNORECASE), "give me the courses"),
+]
+
+
+def correct_asr_text(text: str) -> str:
+    """Apply safe domain substitutions to an ASR partial/final."""
+    t = (text or "").strip()
+    if not t:
+        return t
+    out = t
+    for pat, repl in _ASR_CORRECTIONS:
+        out = pat.sub(repl, out)
+    return out
+
+
 # Lone tokens Kroko often invents from silence / room noise.
 _ASR_GHOST = re.compile(
     r"^(?:"

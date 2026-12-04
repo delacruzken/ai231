@@ -102,7 +102,7 @@ class DelegationService:
         self.registry.close()
 
     def reset_for_session(self) -> dict[str, Any]:
-        """Cancel any active job and wipe the job list (session OFF→ON)."""
+        """Cancel any active job, wipe the job list, and remove job workspace dirs."""
         cancelled = 0
         try:
             active = self.registry.active_job()
@@ -113,11 +113,41 @@ class DelegationService:
             logger.exception("reset_for_session cancel failed")
         cleared = self.registry.clear_all()
         self._session_by_job.clear()
+        workspaces_removed = self._wipe_job_workspaces()
         return {
             "provider": self.provider,
             "jobs_cancelled": cancelled,
             "jobs_cleared": cleared,
+            "workspaces_removed": workspaces_removed,
         }
+
+    def _wipe_job_workspaces(self) -> int:
+        """Remove per-job workspace folders under workspaces_dir (leave documents/)."""
+        import shutil
+        import uuid
+
+        root = self.workspaces_dir
+        if not root.is_dir():
+            return 0
+        removed = 0
+        for child in list(root.iterdir()):
+            if not child.is_dir():
+                continue
+            name = child.name
+            if name in {"documents", "uploads"}:
+                continue
+            # Job ids are UUID hex (with or without dashes).
+            try:
+                uuid.UUID(name)
+            except ValueError:
+                if len(name) != 32 or any(c not in "0123456789abcdef" for c in name.lower()):
+                    continue
+            try:
+                shutil.rmtree(child, ignore_errors=False)
+                removed += 1
+            except Exception:
+                logger.exception("failed to remove job workspace %s", child)
+        return removed
 
     def health(self) -> dict[str, Any]:
         if self.provider == "opencode":
@@ -355,9 +385,12 @@ class DelegationService:
             if not session_id:
                 raise RuntimeError(f"OpenCode session create returned no id: {session}")
             self._session_by_job[job["id"]] = session_id
-            model = (job.get("model") or self.opencode_model or DEFAULT_OPENCODE_MODEL).strip()
-            if not self.opencode.set_model(session_id, model):
-                raise RuntimeError(f"OpenCode refused model {model!r} (is Anthropic connected?)")
+            preferred = (job.get("model") or self.opencode_model or DEFAULT_OPENCODE_MODEL).strip()
+            model = self.opencode.resolve_and_set_model(session_id, preferred)
+            if model != preferred:
+                self.registry.add_revision(
+                    job["id"], f"model fallback {preferred} -> {model}"
+                )
             prompt = (
                 f"ME3 delegated job {job['id']}.\n"
                 f"Specification:\n{job['specification']}\n"

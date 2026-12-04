@@ -80,8 +80,17 @@ class TaskService:
         self.documents.close()
 
     def reset_for_session(self) -> dict[str, int]:
-        """Clear timers/notes/notifications for a fresh session."""
+        """Clear timers/notes/notifications for a session OFF→ON.
+
+        Document sets are not cleared here — uploading often happens while the
+        session is still OFF. Use ``clear_documents()`` / ``reset_for_fresh_run``
+        for process start and UI page load.
+        """
         return self.store.clear_session_ephemeral()
+
+    def clear_documents(self) -> int:
+        """Remove every loaded document set and its chunks."""
+        return int(self.documents.clear_active())
 
     def _tz(self) -> ZoneInfo | timezone:
         try:
@@ -226,6 +235,9 @@ class TaskService:
                 return {"loaded": False, "found": False, "reason": "no document set is loaded"}
             result = self.documents.read(file, location=kwargs.get("location") or "", max_chars=4000)
             return {"loaded": True, "source_kind": "document", **result}
+        if tool == "doc.list":
+            listing = self.documents.list_files(limit=int(kwargs.get("limit") or 200))
+            return {"source_kind": "document", **listing}
         if tool == "web.fetch":
             return self.retrieval.fetch(
                 url=kwargs.get("url"),

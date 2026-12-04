@@ -68,26 +68,32 @@ class SessionConfig(BaseModel):
     silence_normal_ms: int = 700
     silence_incomplete_ms: int = 1800
     silence_clarification_ms: int = 2600
-    # After TTS, ignore mic briefly so laptop speaker→mic echo is not transcribed.
-    echo_hangover_ms: int = 450
-    # When True, do not feed ASR while bot audio is playing (laptop no-AEC default).
-    # Sustained loud speech still barge-in via VAD (see barge_in_*).
+    # After TTS, ignore mic briefly so speaker→mic echo is not transcribed.
+    echo_hangover_ms: int = 500
+    # When True, do not feed ASR while bot audio is playing (software AEC gate).
+    # Sustained louder speech still barge-in via VAD (see barge_in_*).
     gate_asr_while_speaking: bool = True
     # Barge-in: require real mic energy (not silence-boosted VAD). Soft-pause TTS
     # first; only cancel the LLM turn after confirm_ms of sustained speech.
-    barge_in_vad_threshold: float = 0.55
+    barge_in_vad_threshold: float = 0.40
     barge_in_pause_ms: int = 280
-    barge_in_confirm_ms: int = 550
+    barge_in_confirm_ms: int = 900
     barge_in_hangover_ms: int = 200
-    # After soft-pause, allow this much quiet before abandoning (Pi/M1A dips).
-    barge_in_abandon_ms: int = 500
+    # After soft-pause, allow this much quiet before abandoning (ASR catch-up).
+    barge_in_abandon_ms: int = 900
     # After an abandoned soft-pause, ignore new barge energy briefly (echo thrash).
-    barge_in_cooldown_ms: int = 1000
+    barge_in_cooldown_ms: int = 800
+    # Onset audio kept when seeding barge ASR (drop earlier TTS→mic bleed).
+    barge_in_seed_keep_s: float = 0.18
     # Mic RMS must exceed echo EMA * ratio (and absolute floor) to count as barge.
-    barge_in_energy_ratio: float = 2.5
-    barge_in_energy_floor: float = 0.025
+    barge_in_energy_ratio: float = 2.0
+    barge_in_energy_floor: float = 0.018
+    # Always treat this RMS as barge energy (speakerphone shout escape hatch).
+    barge_in_shout_rms: float = 0.055
+    # Cap echo EMA so M1A playback cannot push ratio*EMA above reachable speech.
+    barge_in_echo_ema_cap: float = 0.024
     # Deprecated alias — prefer barge_in_confirm_ms.
-    barge_in_hold_ms: int = 550
+    barge_in_hold_ms: int = 900
     ack_delay_ms: int = 700
     backchannel_enabled: bool = False
     backchannel_cooldown_ms: int = 10000

@@ -13,6 +13,9 @@ from me3.speech.vad import WINDOW
 
 
 def _ctrl(**session_kw) -> SessionController:
+    floor = float(session_kw.get("barge_in_energy_floor", 0.018) or 0.018)
+    session_kw.setdefault("barge_in_echo_ema_cap", floor * 1.35)
+    session_kw.setdefault("barge_in_shout_rms", max(0.055, floor * 3.5))
     cfg = AppConfig(session=SessionConfig(**session_kw))
     ctrl = SessionController(cfg=cfg)
     ctrl.state = SessionState.SPEAKING
@@ -53,11 +56,12 @@ def test_soft_pause_seeds_asr_then_confirm_keeps_interrupt():
     ctrl = _ctrl(
         barge_in_pause_ms=64,
         barge_in_confirm_ms=128,
+        barge_in_abandon_ms=96,
         barge_in_energy_floor=0.012,
         barge_in_energy_ratio=1.8,
     )
     quiet = (np.random.randn(WINDOW).astype(np.float32) * 0.0005).astype(np.float32)
-    speech = (np.random.randn(WINDOW).astype(np.float32) * 0.04).astype(np.float32)
+    speech = (np.random.randn(WINDOW).astype(np.float32) * 0.06).astype(np.float32)
     assert ctrl._watch_barge_in(quiet, SessionState.SPEAKING) is False
 
     # ~2 frames → soft pause + ASR seed of interrupt audio
@@ -70,12 +74,19 @@ def test_soft_pause_seeds_asr_then_confirm_keeps_interrupt():
     ctrl.asr.reset_segment.assert_called()
     ctrl.conversation.cancel_active.assert_not_called()
 
-    # More sustained speech without ASR text must NOT hard-barge (echo guard).
+    # Sustained speech without ASR must stay soft-paused (wait for Zipformer),
+    # not hard-barge or abandon mid-interrupt.
     assert _feed(ctrl, speech, 4) is False
     ctrl.conversation.cancel_active.assert_not_called()
-    ctrl.playback.resume.assert_called()
-    # No interrupt text yet → must not speculative-commit.
+    assert ctrl._barge_soft_paused is True
+    ctrl.playback.resume.assert_not_called()
     ctrl.conversation.commit_user_turn.assert_not_called()
+
+    # Quiet for abandon_ms → resume the reply.
+    assert _feed(ctrl, quiet, 6) is False
+    assert ctrl._barge_soft_paused is False
+    ctrl.playback.resume.assert_called()
+    ctrl.conversation.cancel_active.assert_not_called()
 
 
 def test_hard_barge_commits_complete_interrupt():
@@ -86,7 +97,7 @@ def test_hard_barge_commits_complete_interrupt():
         barge_in_energy_floor=0.012,
         barge_in_energy_ratio=1.8,
     )
-    speech = (np.random.randn(WINDOW).astype(np.float32) * 0.04).astype(np.float32)
+    speech = (np.random.randn(WINDOW).astype(np.float32) * 0.06).astype(np.float32)
     assert ctrl._watch_barge_in(speech, SessionState.SPEAKING) is False
     assert ctrl._watch_barge_in(speech, SessionState.SPEAKING) is False
     assert ctrl._barge_soft_paused is True
@@ -110,7 +121,7 @@ def test_hard_barge_holds_incomplete_interrupt():
         barge_in_energy_floor=0.012,
         barge_in_energy_ratio=1.8,
     )
-    speech = (np.random.randn(WINDOW).astype(np.float32) * 0.04).astype(np.float32)
+    speech = (np.random.randn(WINDOW).astype(np.float32) * 0.06).astype(np.float32)
     assert ctrl._watch_barge_in(speech, SessionState.SPEAKING) is False
     assert ctrl._watch_barge_in(speech, SessionState.SPEAKING) is False
 
@@ -176,6 +187,45 @@ def test_sub_window_chunks_accumulate_then_confirm():
         assert ctrl._barge_keep_asr is True
 
 
+def test_playback_echo_is_absorbed_into_baseline():
+    """Steady speaker→mic energy must raise echo EMA and not soft-pause TTS."""
+    ctrl = _ctrl(
+        barge_in_pause_ms=64,
+        barge_in_confirm_ms=128,
+        barge_in_energy_floor=0.018,
+        barge_in_energy_ratio=2.0,
+        barge_in_echo_ema_cap=0.024,
+        barge_in_shout_rms=0.055,
+    )
+    # Echo-level frames under the cap — should be absorbed, not soft-pause.
+    echo = (np.random.randn(WINDOW).astype(np.float32) * 0.020).astype(np.float32)
+    assert _feed(ctrl, echo, 16) is False
+    assert ctrl._barge_soft_paused is False
+    assert ctrl._echo_rms_ready is True
+    assert ctrl._echo_rms_ema <= 0.024 + 1e-6
+    ctrl.playback.pause.assert_not_called()
+    ctrl.conversation.cancel_active.assert_not_called()
+
+
+def test_shout_rms_soft_pauses_despite_high_echo_ema():
+    """Loud interrupt must clear energy gate even if echo EMA is at cap."""
+    ctrl = _ctrl(
+        barge_in_pause_ms=64,
+        barge_in_confirm_ms=128,
+        barge_in_energy_floor=0.018,
+        barge_in_energy_ratio=2.0,
+        barge_in_echo_ema_cap=0.024,
+        barge_in_shout_rms=0.055,
+    )
+    ctrl._echo_rms_ready = True
+    ctrl._echo_rms_ema = 0.024
+    shout = (np.random.randn(WINDOW).astype(np.float32) * 0.08).astype(np.float32)
+    assert ctrl._watch_barge_in(shout, SessionState.SPEAKING) is False
+    assert ctrl._watch_barge_in(shout, SessionState.SPEAKING) is False
+    assert ctrl._barge_soft_paused is True
+    ctrl.playback.pause.assert_called()
+
+
 def test_soft_pause_survives_brief_quiet_then_confirms():
     """Pi/M1A often dips after TTS mute; must not abandon before confirm."""
     ctrl = _ctrl(
@@ -185,7 +235,7 @@ def test_soft_pause_survives_brief_quiet_then_confirms():
         barge_in_energy_floor=0.012,
         barge_in_energy_ratio=1.8,
     )
-    speech = (np.random.randn(WINDOW).astype(np.float32) * 0.04).astype(np.float32)
+    speech = (np.random.randn(WINDOW).astype(np.float32) * 0.06).astype(np.float32)
     quiet = (np.random.randn(WINDOW).astype(np.float32) * 0.0004).astype(np.float32)
 
     assert ctrl._watch_barge_in(speech, SessionState.SPEAKING) is False

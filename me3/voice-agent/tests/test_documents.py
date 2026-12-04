@@ -82,9 +82,13 @@ def test_extract_docx_pptx_xlsx_pdf():
 
 def test_pack_splits_by_size_and_labels_ranges():
     items = [(f"page {i}", "x" * 400) for i in range(1, 6)]
-    chunks = pack(items, 900)
+    chunks = pack(items, 900, overlap_chars=0)
     assert len(chunks) == 3
     assert chunks[0][0] == "page 1 to page 2"
+    # Default overlap may add chunks; first flush is still the opening pages.
+    with_overlap = pack(items, 900)
+    assert with_overlap[0][0] == "page 1 to page 2"
+    assert len(with_overlap) >= 3
 
 
 def test_fts_query_is_safe_for_punctuation():
@@ -205,8 +209,9 @@ def test_failed_set_is_discarded_and_jobs_run_in_background(tmp_path: Path):
 
 def test_document_tools_are_registered_and_dispatch(tmp_path: Path):
     names = {t["name"] for t in TOOL_DEFINITIONS}
-    assert {"doc_search", "doc_read"} <= names
+    assert {"doc_search", "doc_read", "doc_list"} <= names
     assert _NAME_TO_MCP["doc_search"] == "doc.search"
+    assert _NAME_TO_MCP["doc_list"] == "doc.list"
 
     svc = TaskService(db_path=tmp_path / "t.db", force_mock_retrieval=True, documents_cfg=DocumentsConfig())
     empty = dispatch_tool(svc, "doc_search", {"query": "widget"}, turn_id="t0")
@@ -361,9 +366,24 @@ def test_persona_adds_document_first_rules_only_when_loaded():
     assert "Reference documents" in loaded
     assert "call doc_search first" in loaded
     assert "Top-level folders: sales, docs" in loaded
-    assert "Never say file names" in loaded
+    assert "Do not volunteer file paths" in loaded
     assert "Never answer from training memory" in loaded
     assert "Indexing is still running" not in loaded
+
+
+def test_persona_lists_small_ready_set_files():
+    prompt = build_system_prompt(
+        document_set={
+            "name": "me4",
+            "status": "ready",
+            "file_count": 2,
+            "formats": {"pdf": 1, "xlsx": 1},
+            "folders": ["me4"],
+            "files": ["Curriculum.pdf", "Inventory.xlsx"],
+        }
+    )
+    assert "Files in this set: Curriculum.pdf, Inventory.xlsx" in prompt
+    assert "doc_list" in prompt
 
 
 def test_persona_flags_partial_index_and_never_lists_files():
@@ -380,6 +400,7 @@ def test_persona_flags_partial_index_and_never_lists_files():
     )
     assert "40 of 900 files done" in prompt
     assert "report.pdf" not in prompt
+    assert "Files in this set" not in prompt
 
 
 def test_job_status_is_safe_before_any_upload(tmp_path: Path):
@@ -500,9 +521,65 @@ def test_set_is_searchable_while_indexing_and_summary_has_no_file_names(tmp_path
     store.commit()
     summary = store.active_summary()
     assert summary["status"] == "indexing" and summary["expected_files"] == 3 and summary["file_count"] == 1
+    # While indexing, keep paths out of the prompt summary (partial inventories via doc_list).
+    assert "files" not in summary
     assert "plan.md" not in json.dumps(summary)
     assert store.recover_interrupted() == 1
-    assert store.active_summary()["status"] == "ready"
+    ready = store.active_summary()
+    assert ready["status"] == "ready"
+    assert ready["files"] == ["plan.md"]
+    listing = store.list_files()
+    assert listing["loaded"] and listing["file_count"] == 1
+    assert listing["files"][0]["name"] == "plan.md"
+    store.close()
+
+
+def test_pack_overlap_carries_entity_header_into_next_chunk():
+    items = [
+        ("p1", "006 · Previous Branch [PHX-0001]"),
+        ("p2", "Address line for previous branch only."),
+        ("p3", "007 · 7-Eleven San Juan Corner [PHB-5524]"),
+        ("p4", "Store Profile: Flagship · Staff 18 · POS lanes 4"),
+        ("p5", "008 · Next Branch [PHX-0002]"),
+    ]
+    chunks = pack(items, chunk_chars=90, overlap_chars=50)
+    assert len(chunks) >= 2
+    # Some later chunk must show both the San Juan title and the staff/POS figures.
+    joined = "\n---\n".join(t for _loc, t in chunks)
+    assert "PHB-5524" in joined and "Staff 18" in joined
+    assert any(
+        "San Juan Corner" in text and "Staff 18" in text for _loc, text in chunks
+    )
+
+
+def test_search_stitches_neighbor_chunk_for_branch_header(tmp_path: Path):
+    store = DocumentStore(tmp_path / "stitch.db")
+    set_id = store.create_set("branches", activate=True)
+    store.add_document(
+        set_id,
+        "dir.docx",
+        "docx",
+        1,
+        [
+            (
+                "paragraphs 1-2",
+                "006 · Other Branch [PHX-1]\nLogistics done.\n"
+                "007 · 7-Eleven San Juan Corner [PHB-5524]\nAddress: San Juan",
+            ),
+            (
+                "paragraphs 3-4",
+                "Email: glenn.borja@phb-5524.example.com\n"
+                "Store Profile: Flagship · Staff 18 · POS lanes 4\n"
+                "008 · Tagum View [PHM-9354]",
+            ),
+        ],
+    )
+    hits = store.search("Staff 18 POS lanes 4 PHB-5524", limit=3, max_chars=400)
+    assert hits
+    top = hits[0]["text"]
+    assert "Staff 18" in top and "POS lanes 4" in top
+    assert "San Juan Corner" in top
+    assert "PHB-5524" in top
     store.close()
 
 

@@ -1519,8 +1519,9 @@ function connect() {
   ws.onclose = () => {
     connecting = false;
     forceOffUi();
+    // Reconnect only — do not re-run fresh-run wipe (that is for full page loads).
     setTimeout(() => {
-      void start();
+      connect();
     }, 1500);
   };
   ws.onerror = () => {
@@ -1536,8 +1537,33 @@ function connect() {
   };
 }
 
+async function requestFreshRun() {
+  try {
+    const res = await fetch("/api/runtime/reset", {
+      method: "POST",
+      headers: authHeaders(),
+    });
+    if (!res.ok) {
+      console.warn("runtime reset failed", res.status, await readApiError(res));
+      return;
+    }
+    jobs = [];
+    timers = [];
+    notes = [];
+    toasts = [];
+    highlightJobId = null;
+    session = { ...session, transcript: [] };
+    await refreshTasks();
+    await refreshDocuments();
+  } catch (err) {
+    console.warn("runtime reset error", err);
+  }
+}
+
 async function start() {
   authToken = await resolveToken();
+  render();
+  await requestFreshRun();
   render();
   connect();
 }

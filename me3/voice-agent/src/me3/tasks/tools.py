@@ -174,7 +174,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "technical, legal, medical, or trade term for it in the alternates (what a "
             "document about that subject would actually call it). If the passages returned are "
             "not about the question, search again with different, more specific terms once, "
-            "then use web_search."
+            "then use web_search. If a hit has a code or figures but the store/branch/course "
+            "title looks cut off or missing, call doc_read on that file/location before naming it."
         ),
         "input_schema": {
             "type": "object",
@@ -205,6 +206,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "location": {"type": "string", "description": "Optional section label"},
             },
             "required": ["file"],
+        },
+    },
+    {
+        "name": "doc_list",
+        "description": (
+            "List every file in the loaded document set (name, format, size). Call this when the "
+            "owner asks what files are loaded, how many files, or for the file names. Prefer this "
+            "over guessing from search hits. You may say the file names aloud for this request."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Optional max files to return (default 200, max 500)",
+                },
+            },
         },
     },
     {
@@ -423,6 +441,7 @@ _NAME_TO_MCP = {
     "web_crawl": "web.crawl",
     "doc_search": "doc.search",
     "doc_read": "doc.read",
+    "doc_list": "doc.list",
     "jobs_submit": "jobs.submit",
     "jobs_status": "jobs.status",
     "jobs_update": "jobs.update",

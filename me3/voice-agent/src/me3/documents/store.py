@@ -49,6 +49,22 @@ def content_terms(text: str) -> list[str]:
     return seen
 
 
+def _counts_as_user_skip(entry: dict[str, Any] | None) -> bool:
+    """True for skips worth showing in the Documents UI summary."""
+    if not entry:
+        return False
+    reason = str(entry.get("reason") or "")
+    path = str(entry.get("path") or "").replace("\\", "/")
+    if reason.startswith("note:"):
+        return False
+    if reason == "hidden or system file":
+        return False
+    parts = [p for p in path.split("/") if p]
+    if any(p == "__MACOSX" or p.startswith("._") for p in parts):
+        return False
+    return True
+
+
 def fts_query(text: str) -> str:
     """Quote each content word and OR them together, so punctuation cannot break MATCH."""
     return " OR ".join(f'"{w}"' for w in content_terms(text))
@@ -287,7 +303,12 @@ class DocumentStore:
             return data
 
     def active_summary(self) -> dict[str, Any] | None:
-        """Compact view for the system prompt: counts, formats, top-level folders. No file names."""
+        """Compact view for the system prompt: counts, formats, folders.
+
+        Large check-day sets omit paths (thousands of names are noise). Small ready
+        sets include basenames so the agent can answer "what files are loaded?"
+        without a separate tool call.
+        """
         with self._lock:
             row = self._active_row()
             if not row:
@@ -298,17 +319,21 @@ class DocumentStore:
                 return dict(self._summary_cache[1])
             formats = Counter()
             folders: Counter[str] = Counter()
-            for r in self.conn.execute("SELECT path, format FROM documents WHERE set_id = ?", (row["id"],)):
+            paths: list[str] = []
+            for r in self.conn.execute(
+                "SELECT path, format FROM documents WHERE set_id = ? ORDER BY path",
+                (row["id"],),
+            ):
                 formats[r["format"]] += 1
                 parts = PurePosixPath(r["path"]).parts
                 if len(parts) > 1:
                     folders[parts[0]] += 1
-            # Informational extract notes were historically stored as "note: …" skip rows.
+                paths.append(str(r["path"]))
+            # Cosmetic skips (OCR notes, macOS __MACOSX/._* junk) stay in DB for logs
+            # but must not inflate the Documents UI "N skipped" count.
             raw_skipped = json.loads(row["skipped_json"] or "[]")
-            real_skipped = [
-                s for s in raw_skipped if not str((s or {}).get("reason") or "").startswith("note:")
-            ]
-            summary = {
+            real_skipped = [s for s in raw_skipped if _counts_as_user_skip(s)]
+            summary: dict[str, Any] = {
                 "name": row["name"],
                 "status": row["status"],
                 "file_count": files,
@@ -320,8 +345,44 @@ class DocumentStore:
                 "folders": [f for f, _ in folders.most_common(15)],
                 "skipped": len(real_skipped),
             }
+            # Ready + small: expose basenames in the prompt. Large / still-indexing sets
+            # stay path-free here; use doc_list for an explicit inventory.
+            if row["status"] == "ready" and 0 < files <= 24:
+                summary["files"] = [PurePosixPath(p).name for p in paths]
             self._summary_cache = (key, summary)
             return dict(summary)
+
+    def list_files(self, *, limit: int = 200) -> dict[str, Any]:
+        """Return paths in the active set (for doc_list / inventory questions)."""
+        with self._lock:
+            row = self._active_row()
+            if not row:
+                return {"loaded": False, "files": [], "file_count": 0}
+            limit = max(1, min(int(limit or 200), 500))
+            docs = [
+                {
+                    "path": r["path"],
+                    "name": PurePosixPath(r["path"]).name,
+                    "format": r["format"],
+                    "bytes": r["bytes"],
+                    "chunk_count": r["chunk_count"],
+                }
+                for r in self.conn.execute(
+                    "SELECT path, format, bytes, chunk_count FROM documents WHERE set_id = ? ORDER BY path LIMIT ?",
+                    (row["id"], limit),
+                )
+            ]
+            total = self.conn.execute(
+                "SELECT COUNT(*) FROM documents WHERE set_id = ?", (row["id"],)
+            ).fetchone()[0]
+            return {
+                "loaded": True,
+                "document_set": row["name"],
+                "status": row["status"],
+                "file_count": total,
+                "files": docs,
+                "truncated": total > len(docs),
+            }
 
     def _doc_freq(self, term: str) -> int:
         """Number of sections containing ``term``, counted only up to ``_COMMON_DF``."""
@@ -364,8 +425,9 @@ class DocumentStore:
                 if len(rows) >= min(limit, 3):
                     break
             total = self.conn.execute("SELECT COALESCE(MAX(id), 1) FROM doc_chunks").fetchone()[0]
-        hits = self._hits(rows, max_chars)
-        return _rerank(hits, rows, terms, freq, total)[: int(limit)]
+            hits = self._hits(rows, max_chars)
+            ranked = _rerank(hits, rows, terms, freq, total)[: int(limit)]
+            return self._stitch_neighbors(ranked, max_chars=max_chars)
 
     def _run_match(self, q: str, set_id: str, limit: int) -> list[sqlite3.Row]:
         # FTS first, then join in that order (CROSS JOIN pins it, +set_id keeps the planner off the
@@ -377,7 +439,8 @@ class DocumentStore:
                 SELECT rowid AS id, bm25(doc_fts) AS score FROM doc_fts
                 WHERE doc_fts MATCH ? ORDER BY score LIMIT ?
             )
-            SELECT c.id AS chunk_id, d.path AS file, d.format AS format, c.location AS location,
+            SELECT c.id AS chunk_id, c.document_id AS document_id, c.ordinal AS ordinal,
+                   d.path AS file, d.format AS format, c.location AS location,
                    c.text AS text, m.score AS score
             FROM m
             CROSS JOIN doc_chunks c ON c.id = m.id
@@ -394,6 +457,8 @@ class DocumentStore:
         return [
             {
                 "chunk_id": r["chunk_id"],
+                "document_id": r["document_id"],
+                "ordinal": int(r["ordinal"]),
                 "file": r["file"],
                 "format": r["format"],
                 "location": r["location"],
@@ -403,6 +468,75 @@ class DocumentStore:
             }
             for r in rows
         ]
+
+    def _stitch_neighbors(
+        self, hits: list[dict[str, Any]], *, max_chars: int
+    ) -> list[dict[str, Any]]:
+        """Attach ±1 ordinal from the same file so entity headers stay with their bodies.
+
+        Directory / curriculum rows often split across pack() boundaries: the branch title
+        and code land in chunk N, staff/POS (or prerequisites) in chunk N+1. Without the
+        neighbor, the model invents a name for correct figures (e.g. PHB-5524 → wrong store).
+        """
+        if not hits:
+            return hits
+        # Center chunk stays intact; neighbors fill the remaining budget.
+        budget = max(int(max_chars), min(int(max_chars) * 2, 1800))
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            for hit in hits:
+                doc_id = hit.get("document_id")
+                ordinal = hit.get("ordinal")
+                if doc_id is None or ordinal is None:
+                    out.append(hit)
+                    continue
+                neighbors = self.conn.execute(
+                    """
+                    SELECT ordinal, location, text FROM doc_chunks
+                    WHERE document_id = ? AND ordinal BETWEEN ? AND ?
+                    ORDER BY ordinal
+                    """,
+                    (doc_id, int(ordinal) - 1, int(ordinal) + 1),
+                ).fetchall()
+                by_ord = {int(r["ordinal"]): r for r in neighbors}
+                center = by_ord.get(int(ordinal))
+                if center is None:
+                    out.append(hit)
+                    continue
+                center_text = str(center["text"] or "")
+                prev = by_ord.get(int(ordinal) - 1)
+                nxt = by_ord.get(int(ordinal) + 1)
+                remain = max(0, budget - len(center_text) - 2)
+                prev_take = remain // 2 if prev and nxt else remain
+                next_take = remain - prev_take
+                prev_text = ""
+                next_text = ""
+                locs = [str(center["location"] or hit.get("location") or "")]
+                if prev and prev_take > 0:
+                    raw = str(prev["text"] or "")
+                    prev_text = raw[-prev_take:] if len(raw) > prev_take else raw
+                    locs.insert(0, str(prev["location"] or ""))
+                if nxt and next_take > 0:
+                    raw = str(nxt["text"] or "")
+                    next_text = raw[:next_take] if len(raw) > next_take else raw
+                    locs.append(str(nxt["location"] or ""))
+                pieces = [p for p in (prev_text, center_text, next_text) if p]
+                merged = "\n".join(pieces)
+                stitched = dict(hit)
+                stitched["text"] = merged[:budget]
+                stitched["truncated"] = len(merged) > budget or bool(hit.get("truncated"))
+                # Dedupe identical location labels while preserving order.
+                seen_loc: list[str] = []
+                for loc in locs:
+                    if loc and loc not in seen_loc:
+                        seen_loc.append(loc)
+                if len(seen_loc) > 1:
+                    stitched["location"] = f"{seen_loc[0]} … {seen_loc[-1]}"
+                # Drop internal join keys from the tool payload.
+                stitched.pop("document_id", None)
+                stitched.pop("ordinal", None)
+                out.append(stitched)
+        return out
 
     def search_multi(
         self, queries: list[str], *, limit: int = 5, max_chars: int = 900

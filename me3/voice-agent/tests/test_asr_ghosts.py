@@ -4,8 +4,21 @@ from __future__ import annotations
 
 import time
 
-from me3.conversation.asr_filters import is_asr_ghost, is_weak_barge_interrupt
+from me3.conversation.asr_filters import (
+    correct_asr_text,
+    is_asr_ghost,
+    is_weak_barge_interrupt,
+)
 from me3.conversation.turn_taker import TurnTaker, TurnTakerConfig
+
+
+def test_correct_asr_prerequisite_and_courses():
+    assert "prerequisite" in correct_asr_text(
+        "What's the pre-acquisitive path from Principles of Machine Learning"
+    ).lower()
+    assert "courses" in correct_asr_text(
+        "Give me the horses in order."
+    ).lower()
 
 
 def test_ghost_tokens():

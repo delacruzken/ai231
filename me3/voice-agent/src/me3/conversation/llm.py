@@ -34,12 +34,30 @@ _SMALL_TALK = {
     "sure", "right", "well", "um", "uh", "so", "kaki",
 }
 
+_FILE_INVENTORY = re.compile(
+    r"(?:"
+    r"\b(?:file\s+names?|names?\s+of\s+(?:each\s+)?(?:the\s+)?files?|"
+    r"list\s+(?:(?:all|the|every)\s+)?files?|what\s+files?\s+(?:are|do|have)|"
+    r"how\s+many\s+files?|file\s+list|which\s+files?\b|"
+    r"share\s+(?:(?:the|me)\s+)?(?:file\s+)?names?|"
+    r"get\s+(?:(?:the|me)\s+)?(?:file\s+)?names?)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def wants_file_inventory(user: str) -> bool:
+    """True when the owner is asking for the loaded file list / names / count."""
+    return bool(_FILE_INVENTORY.search(user or ""))
+
 
 def should_search_documents(user: str, routing: DocumentRouting | None) -> bool:
     """Search the loaded documents for any substantive question that is not about this
     session's own state (timers, notes, jobs, clock). Chit-chat with under two content words
     skips the search so a greeting does not cost a tool round."""
     if not routing or not routing.loaded or is_session_local(user):
+        return False
+    if wants_file_inventory(user):
         return False
     return routing.matches or len([t for t in content_terms(user) if t not in _SMALL_TALK]) >= 2
 
@@ -62,9 +80,17 @@ def doc_search_is_weak(args: dict[str, Any], out: dict[str, Any]) -> bool:
     return best < _WEAK_COVERAGE
 
 
-def _next_forced_tool(done: list[dict[str, Any]], *, doc_first: bool, force_web: bool) -> str | None:
+def _next_forced_tool(
+    done: list[dict[str, Any]],
+    *,
+    doc_first: bool,
+    force_web: bool,
+    force_list: bool = False,
+) -> str | None:
     """Document search first when it may answer; then web search for live facts."""
     names = {tr.get("name") for tr in done}
+    if force_list and "doc_list" not in names:
+        return "doc_list"
     if doc_first and "doc_search" not in names:
         return "doc_search"
     if force_web and "web_search" not in names:
@@ -402,12 +428,17 @@ class AnthropicLLM(BaseLLM):
                 last_user = m["content"]
                 break
         doc_first = should_search_documents(last_user, document_routing)
+        force_list = bool(
+            document_routing
+            and document_routing.loaded
+            and wants_file_inventory(last_user)
+        )
         # When the loaded documents match, they answer first; web is then required only for
         # explicitly time-sensitive wording (generic "What is...?" stays on the documents).
         if doc_first:
             force_web = is_time_sensitive(last_user)
         else:
-            force_web = needs_live_web_evidence(last_user)
+            force_web = needs_live_web_evidence(last_user) and not force_list
         try:
             if tools_enabled and tool_executor:
                 # Tool round(s) non-streaming for reliability, then stream final text.
@@ -416,7 +447,7 @@ class AnthropicLLM(BaseLLM):
                 # only say "I'll submit…" without creating a job.
                 weak_doc_calls = 0
                 web_fallback = False
-                for round_i in range(6 if doc_first else 4):
+                for round_i in range(6 if doc_first or force_list else 4):
                     with self._lock:
                         if tid in self._cancel:
                             return
@@ -430,7 +461,12 @@ class AnthropicLLM(BaseLLM):
                     # Force the next evidence tool the turn needs: documents first when the
                     # loaded set matches the question, then web search for live facts (so
                     # Haiku cannot answer stale world facts from training memory).
-                    forced = _next_forced_tool(tool_results_acc, doc_first=doc_first, force_web=force_web or web_fallback)
+                    forced = _next_forced_tool(
+                        tool_results_acc,
+                        doc_first=doc_first,
+                        force_web=force_web or web_fallback,
+                        force_list=force_list,
+                    )
                     if forced:
                         kwargs["tool_choice"] = {"type": "tool", "name": forced}
                         logger.info("forcing %s turn=%s", forced, tid)

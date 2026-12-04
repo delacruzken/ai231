@@ -373,6 +373,11 @@ class IngestJobs:
         job = self.status()
         return bool(job and job["state"] in ("queued", "indexing"))
 
+    def clear(self) -> None:
+        """Drop in-memory ingest status (does not stop a running worker thread mid-file)."""
+        with self._lock:
+            self._job = None
+
     def submit(self, upload: Path, name: str, *, delete_after: bool = True) -> dict[str, Any]:
         job_id = str(uuid4())
         with self._lock:

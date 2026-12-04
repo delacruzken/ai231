@@ -697,7 +697,11 @@ class SessionController:
 
     def _speak(self, text: str, kind: str) -> None:
         from me3.benchmark.marks import mark
+        from me3.conversation.speech_text import strip_speech_markup
 
+        text = strip_speech_markup(text)
+        if not text:
+            return
         if not self.tts or not self.playback:
             return
         with self._lock:
@@ -867,7 +871,8 @@ class SessionController:
             self.vad.reset()
         if self.conversation:
             self.conversation.reset_listening()
-        # Fresh session: wipe timers/notes/jobs (owner profile + publications kept).
+        # Fresh session: wipe timers/notes/jobs. Documents survive so a pack uploaded
+        # while OFF is still available after enabling — full wipe is process/UI load.
         reset_summary = self._reset_session_tools()
         self._emit({"type": "session_tools_reset", **reset_summary})
         logger.info(
@@ -876,8 +881,47 @@ class SessionController:
             reset_summary,
         )
 
+    def reset_for_fresh_run(self, *, reason: str = "fresh_run") -> dict[str, Any]:
+        """Wipe demo state: documents, jobs/workspaces, timers/notes, transcript, chat memory.
+
+        Owner profile and publication history are kept. Used on process start and UI
+        page load — not on every session ON (so docs can be uploaded while OFF).
+        """
+        summary: dict[str, Any] = {"reason": reason}
+        try:
+            if self.conversation:
+                self.conversation.cancel_active(reason)
+                self.conversation.reset_listening()
+                try:
+                    self.conversation.memory.close_session()
+                except Exception:
+                    logger.debug("memory close_session failed", exc_info=True)
+        except Exception as exc:
+            summary["conversation_error"] = str(exc)
+        try:
+            with self._lock:
+                self.transcript.clear()
+                self.last_error = None
+        except Exception as exc:
+            summary["transcript_error"] = str(exc)
+        try:
+            summary["document_sets_cleared"] = self.tasks.clear_documents()
+        except Exception as exc:
+            logger.exception("fresh run document clear failed")
+            summary["documents_error"] = str(exc)
+        summary.update(self._reset_session_tools())
+        try:
+            if self.conversation:
+                self.conversation.document_set = self.tasks.documents.active_summary()
+                self.conversation.refresh_system_prompt()
+        except Exception as exc:
+            summary["prompt_error"] = str(exc)
+        self._emit({"type": "runtime_reset", **summary})
+        logger.info("fresh run reset (%s): %s", reason, summary)
+        return summary
+
     def _reset_session_tools(self) -> dict[str, Any]:
-        """Clear ephemeral tools state on each OFF→ON (demo / session restart)."""
+        """Clear timers/notes/jobs on session OFF→ON (documents stay until fresh-run wipe)."""
         summary: dict[str, Any] = {}
         try:
             summary["tasks"] = self.tasks.reset_for_session()
@@ -1162,7 +1206,7 @@ class SessionController:
         ):
             return False
 
-        thr = float(getattr(self.cfg.session, "barge_in_vad_threshold", 0.55) or 0.55)
+        thr = float(getattr(self.cfg.session, "barge_in_vad_threshold", 0.40) or 0.40)
         pause_ms = int(getattr(self.cfg.session, "barge_in_pause_ms", 280) or 280)
         confirm_ms = int(
             getattr(self.cfg.session, "barge_in_confirm_ms", None)
@@ -1171,13 +1215,25 @@ class SessionController:
         )
         confirm_ms = max(confirm_ms, pause_ms)
         abandon_ms = int(getattr(self.cfg.session, "barge_in_abandon_ms", 500) or 500)
-        ratio = float(getattr(self.cfg.session, "barge_in_energy_ratio", 2.5) or 2.5)
-        floor = float(getattr(self.cfg.session, "barge_in_energy_floor", 0.025) or 0.025)
+        ratio = float(getattr(self.cfg.session, "barge_in_energy_ratio", 2.0) or 2.0)
+        floor = float(getattr(self.cfg.session, "barge_in_energy_floor", 0.018) or 0.018)
+        # Absolute RMS that always counts as barge energy (EMeet shout path).
+        # Keeps speakerphone echo tracking from locking out real interrupts.
+        shout_rms = float(getattr(self.cfg.session, "barge_in_shout_rms", 0.055) or 0.055)
+        # Cap on echo EMA — speaker↔mic coupling on M1A can be loud; without a
+        # cap, ratio*EMA climbs above any reachable shout level.
+        echo_cap = float(
+            getattr(self.cfg.session, "barge_in_echo_ema_cap", None)
+            or (floor * 1.35)
+        )
         # After TTS ducks, ease slightly for confirm — but not enough for room noise.
         active_floor = floor * (0.75 if self._barge_soft_paused else 1.0)
         # Thinking has no TTS echo baseline; ambient noise used to trip barge easily.
         if state == SessionState.THINKING and not playing:
             active_floor = max(active_floor, floor * 1.35)
+        # While TTS is audible, track speaker→mic coupling as the echo baseline
+        # (software AEC). Soft-pause ducks playback — stop inflating from user speech.
+        track_echo = (playing or state == SessionState.SPEAKING) and not self._barge_soft_paused
 
         # Separate from ASR `_vad_buf` so soft-pause live capture isn't double-fed.
         self._barge_vad_buf = np.concatenate(
@@ -1192,8 +1248,21 @@ class SessionController:
             rms = float(np.sqrt(np.mean(np.square(frame)) + 1e-12))
 
             if not self._echo_rms_ready:
-                self._echo_rms_ema = min(rms, floor * 0.25)
+                # Seed near the energy floor while TTS plays so the first frames
+                # aren't mistaken for barge, but a loud interrupt can still clear
+                # ratio*EMA before the baseline absorbs steady echo.
+                if track_echo:
+                    self._echo_rms_ema = min(max(rms, floor * 0.35), echo_cap)
+                else:
+                    self._echo_rms_ema = min(rms, floor * 0.25)
                 self._echo_rms_ready = True
+            elif track_echo:
+                # Absorb only sub-barge mic energy into the echo baseline, and
+                # never above echo_cap — otherwise M1A playback locks barge out.
+                barge_band = max(self._echo_rms_ema * ratio * 0.85, active_floor)
+                if rms <= barge_band:
+                    blended = 0.88 * self._echo_rms_ema + 0.12 * min(rms, echo_cap)
+                    self._echo_rms_ema = min(max(blended, self._echo_rms_ema * 0.98), echo_cap)
             else:
                 baseline = max(self._echo_rms_ema, 1e-6)
                 if rms < max(baseline * 1.25, floor * 0.5):
@@ -1201,7 +1270,9 @@ class SessionController:
 
             # Require absolute energy — never barge on near-silence.
             aec_like = self._echo_rms_ema < max(floor * 0.5, 0.004)
-            if aec_like:
+            if rms >= shout_rms:
+                energy_hit = True
+            elif aec_like:
                 energy_hit = rms >= active_floor
             else:
                 energy_hit = rms >= max(active_floor, self._echo_rms_ema * ratio)
@@ -1274,8 +1345,22 @@ class SessionController:
                     break
                 self._soft_barge_pause()
             if self._barge_speech_ms >= confirm_ms:
-                confirmed = True
-                break
+                if self.benchmark:
+                    confirmed = True
+                    break
+                # Live: never hard-barge (or abandon) just because the timer
+                # elapsed. Zipformer often needs >500ms after TTS ducks before
+                # a partial appears; empty/weak → keep soft-paused until ASR
+                # catches up or abandon_ms of quiet backs out.
+                from me3.conversation.asr_filters import is_weak_barge_interrupt
+
+                partial = ""
+                if self.conversation:
+                    raw = self.conversation.turn_taker.partial_text
+                    partial = raw.strip() if isinstance(raw, str) else ""
+                if partial and not is_weak_barge_interrupt(partial):
+                    confirmed = True
+                    break
 
         # Buffer interrupt audio from first energy hit through confirm (incl. short gaps).
         if speech_this_chunk or self._barge_asr_buf or self._barge_asr_live:
@@ -1284,21 +1369,6 @@ class SessionController:
                 self._barge_asr_buf = self._barge_asr_buf[-40:]
 
         if not confirmed:
-            return False
-        # Echo can accumulate confirm_ms with zero/weak ASR — do not cancel the reply.
-        from me3.conversation.asr_filters import is_weak_barge_interrupt
-
-        partial = ""
-        if self.conversation:
-            raw = self.conversation.turn_taker.partial_text
-            partial = raw.strip() if isinstance(raw, str) else ""
-        if not partial or is_weak_barge_interrupt(partial):
-            logger.info(
-                "barge confirm rejected after %.0fms (weak/empty interrupt: %s)",
-                self._barge_speech_ms,
-                (partial[:80] if partial else "(none)"),
-            )
-            self._abandon_soft_barge()
             return False
         self._hard_barge_in(self._barge_speech_ms)
         return True
@@ -1321,7 +1391,19 @@ class SessionController:
         """Reset ASR once and replay buffered interrupt audio as the new utterance."""
         if self._barge_asr_live:
             return
-        buffered = list(self._barge_asr_buf)
+        # Drop leading TTS→mic bleed. Keep only a short onset tail so Kroko
+        # doesn't lock onto echo scraps like "initiative bad" before the user.
+        keep_s = float(getattr(self.cfg.session, "barge_in_seed_keep_s", 0.18) or 0.18)
+        keep_n = max(0, int(16000 * keep_s))
+        if self._barge_asr_buf and keep_n > 0:
+            flat = np.concatenate(
+                [c.astype(np.float32, copy=False) for c in self._barge_asr_buf]
+            )
+            if flat.size > keep_n:
+                flat = flat[-keep_n:]
+            buffered = [flat] if flat.size else []
+        else:
+            buffered = []
         self._barge_asr_buf.clear()
         self._vad_buf = np.zeros(0, dtype=np.float32)
         self._vad_in_speech = False
@@ -1338,7 +1420,10 @@ class SessionController:
                 self._forward_asr(piece, SessionState.LISTENING)
             except Exception:
                 logger.exception("barge ASR seed failed")
-        logger.info("barge ASR capture started (%d chunks)", len(buffered))
+        logger.info(
+            "barge ASR capture started (%d seed samples)",
+            sum(len(p) for p in buffered),
+        )
 
     def _force_clear_barge(self, *, reason: str) -> None:
         """Drop soft-pause / live barge without confirming (mute, echo guard)."""

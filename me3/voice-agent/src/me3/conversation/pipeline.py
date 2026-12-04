@@ -16,6 +16,7 @@ from me3.conversation.memory import ConversationMemory
 from me3.conversation.overlap import OverlapClassifier, OverlapConfig
 from me3.conversation.persona import build_system_prompt
 from me3.conversation.asr_filters import is_asr_ghost
+from me3.conversation.speech_text import strip_speech_markup
 from me3.conversation.turn_taker import TurnTaker, TurnTakerConfig
 from me3.delegation.service import DelegationService
 from me3.profile.owner import OwnerProfileStore
@@ -165,6 +166,9 @@ class ConversationOrchestrator:
         self.turn_taker.cancel_pending()
 
     def on_asr_partial(self, text: str) -> None:
+        from me3.conversation.asr_filters import correct_asr_text
+
+        text = correct_asr_text(text)
         self.turn_taker.on_partial(text)
         self.overlap.on_partial(text)
 
@@ -175,7 +179,9 @@ class ConversationOrchestrator:
         Feeding those into ``turn_taker.on_partial`` re-seeded the same utterance
         and caused a second commit ~silence_normal_ms later (duplicate Q&A).
         """
-        text = (text or "").strip()
+        from me3.conversation.asr_filters import correct_asr_text
+
+        text = correct_asr_text((text or "").strip())
         if not text:
             return
         with self._lock:
@@ -411,13 +417,15 @@ class ConversationOrchestrator:
                         mark("llm_first_token")
                         first_token = False
                         logger.info("KAKI llm_first_token turn=%s…", turn_id[:8])
+
                     full += chunk.text
                     sentence_buf += chunk.text
+                    spoken_full = strip_speech_markup(full)
                     self.on_event(
                         {
                             "type": "transcript",
                             "role": "assistant",
-                            "text": full,
+                            "text": spoken_full,
                             "partial": True,
                             "turn_id": turn_id,
                         }
@@ -431,7 +439,7 @@ class ConversationOrchestrator:
                         m = re.search(r"[.!?]\s+", sentence_buf)
                         if not m:
                             break
-                        sent = sentence_buf[: m.end()].strip()
+                        sent = strip_speech_markup(sentence_buf[: m.end()])
                         sentence_buf = sentence_buf[m.end() :]
                         if not sent:
                             continue
@@ -441,7 +449,7 @@ class ConversationOrchestrator:
                             first = False
                         logger.info("KAKI speak: %s", sent[:120])
                         self.speak(sent, "assistant")
-                rem = sentence_buf.strip()
+                rem = strip_speech_markup(sentence_buf)
                 if rem:
                     with self._lock:
                         if self.active_turn_id != turn_id:
@@ -452,18 +460,19 @@ class ConversationOrchestrator:
                         first = False
                     logger.info("KAKI speak: %s", rem[:120])
                     self.speak(rem, "assistant")
-                if full.strip():
-                    logger.info("KAKI done (%s): %s", self.llm_backend, full.strip()[:160])
+                clean_full = strip_speech_markup(full)
+                if clean_full:
+                    logger.info("KAKI done (%s): %s", self.llm_backend, clean_full[:160])
                     self.memory.add_turn(
                         "assistant",
-                        full.strip(),
+                        clean_full,
                         meta={"turn_id": turn_id, "llm": self.llm_backend},
                     )
                     self.on_event(
                         {
                             "type": "transcript",
                             "role": "assistant",
-                            "text": full.strip(),
+                            "text": clean_full,
                             "partial": False,
                             "turn_id": turn_id,
                         }

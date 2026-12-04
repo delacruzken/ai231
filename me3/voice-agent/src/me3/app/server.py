@@ -136,7 +136,11 @@ def create_app(controller: SessionController | None = None) -> FastAPI:
         anthropic_model=cfg.models.llm,
     )
 
-    ctrl.tasks.documents.recover_interrupted()
+    # Every process start is a fresh demo run: drop leftover docs/jobs/timers.
+    # (recover_interrupted is skipped — partial indexes must not survive restart.)
+    startup_reset = ctrl.reset_for_fresh_run(reason="process_start")
+    documents_jobs.clear()
+    logger.info("startup fresh run: %s", startup_reset)
     import_dir = (ROOT / cfg.documents.import_dir).resolve()
 
     @asynccontextmanager
@@ -494,6 +498,20 @@ def create_app(controller: SessionController | None = None) -> FastAPI:
         if documents_jobs.busy():
             raise HTTPException(status_code=409, detail="a document set is still indexing")
         return {"cleared": ctrl.tasks.documents.clear_active()}
+
+    @app.post("/api/runtime/reset")
+    def post_runtime_reset(_: None = Depends(auth)):
+        """Fresh demo run: clear documents, jobs, timers/notes, transcript.
+
+        Called on UI page load and safe to call anytime. Owner profile and
+        publication history are kept.
+        """
+        if documents_jobs.busy():
+            # Still wipe the index intent; clear status so UI does not show a stale job.
+            documents_jobs.clear()
+        summary = ctrl.reset_for_fresh_run(reason="ui_page_load")
+        documents_jobs.clear()
+        return {"ok": True, **summary}
 
     @app.get("/api/devices")
     def devices(_: None = Depends(auth)):
